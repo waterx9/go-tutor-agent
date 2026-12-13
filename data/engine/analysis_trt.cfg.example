@@ -1,0 +1,25 @@
+# KataGo Analysis Engine Generic Configuration (19x19 Go Tutor Agent)
+# Copy to analysis_trt.cfg to customize for your GPU/CPU if needed.
+
+logDir = katago_logs
+logAllRequests = false
+logAllResponses = false
+logSearchInfo = false
+
+# Parallel analysis settings (safe default for 6GB-16GB GPUs or CPU)
+numAnalysisThreads = 2
+numSearchThreadsPerAnalysisThread = 8
+nnMaxBatchSize = 16
+nnCacheSizePowerOfTwo = 20
+nnMutexPoolSizePowerOfTwo = 16
+
+# Report all winrates/scoreLeads/ownership consistently from Black perspective
+reportAnalysisWinratesAs = BLACK
+
+# 19x19 Go board & extended variation depth
+analysisPVLen = 15
+nnRandomize = true
+
+# Optional: On dual-GPU laptops/desktops (e.g. AMD iGPU + NVIDIA dGPU),
+# uncomment and set the OpenCL device index of your dedicated GPU (0 or 1):
+# openclDeviceToUse = 0

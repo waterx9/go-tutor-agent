@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>围棋教学 Agent v1.2 · KataGo 拟人对弈与实时讲解</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo">⚫⚪</span>
+      <div>
+        <h1>围棋教学 Agent <span class="badge-ver">v1.2</span></h1>
+        <p id="topbarSubtitle" class="subtitle">野狐 12k 自学工作台 ｜ KataGo 拟人陪练 · 实时教练讲解 · 引擎出事实</p>
+      </div>
+    </div>
+
+    <nav class="nav-tabs">
+      <button class="tab-btn active" data-tab="sparring">⚔️ KataGo 对弈 &amp; 实时讲解</button>
+      <button class="tab-btn" data-tab="review">📊 野狐复盘 &amp; 反问</button>
+      <button class="tab-btn" data-tab="joseki">📖 定式实验室</button>
+      <button class="tab-btn" data-tab="report">📈 周报 &amp; 段位校准</button>
+    </nav>
+
+    <div class="status-cluster">
+      <span id="engineBadge" class="status-pill">引擎检测中...</span>
+      <span id="llmBadge" class="status-pill" style="cursor:pointer" title="点击前往配置 LLM API">LLM 检测中...</span>
+      <span id="userRankBadge" class="status-pill rank">Player · 12k (rank_16k)</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Column: Shared High-Precision Go Board Stage -->
+    <section class="board-column">
+      <div class="board-header-bar">
+        <div id="boardTitle" class="board-title">就绪 — 点击右侧「开始新对局」与拟人 KataGo 实时对弈</div>
+        <div id="boardMeta" class="board-meta">提子 黑:0 白:0 ｜ 贴目 7.5 目</div>
+      </div>
+
+      <div class="board-stage">
+        <canvas id="goBoardCanvas" width="560" height="560"></canvas>
+      </div>
+
+      <!-- Variation Path Stepper Bar (supports ← / → keyboard stepping) -->
+      <div id="variationStepperBar" class="var-stepper-bar hidden">
+        <div class="var-stepper-info">
+          <span id="varStepperLabel" class="var-stepper-label">变化演示</span>
+          <span id="varStepperCounter" class="var-stepper-counter">第 0 / 0 手</span>
+        </div>
+        <div class="var-stepper-btns">
+          <button id="btnVarFirst" class="btn-xs" title="回到第 1 手 (Home)">⏮ 起点</button>
+          <button id="btnVarPrev" class="btn-xs" title="回退一手 (←)">◀ 回退 (←)</button>
+          <button id="btnVarNext" class="btn-xs primary" title="前进一手 (→)">▶ 前进 (→)</button>
+          <button id="btnVarLast" class="btn-xs" title="显示全部演变 (End)">⏭ 全部</button>
+          <button id="btnVarExit" class="btn-xs warn" title="退出变化演示 (Esc)">✕ 退出</button>
+        </div>
+      </div>
+
+      <!-- Live Sparring Board Toolbar -->
+      <div id="sparringBoardControls" class="board-controls">
+        <div class="sparring-status-row">
+          <span id="sparringTurnBadge" class="turn-badge">等待开局</span>
+          <div class="toggle-group">
+            <label title="取消勾选后仅隐藏解说界面，教练仍在后台正常分析记录，随时可重新勾选查看"><input type="checkbox" id="chkSparringCoach" checked /> 显示实时解说</label>
+            <label><input type="checkbox" id="chkSparringOwnership" /> 领地热图</label>
+            <label><input type="checkbox" id="chkSparringDragons" /> 大龙强弱</label>
+          </div>
+          <div class="btn-row">
+            <button id="btnSparringExitVar" class="btn-sm warn hidden">返回实战盘面</button>
+            <button id="btnSparringUndo" class="btn-sm" disabled>↩ 悔棋订正</button>
+            <button id="btnSparringPass" class="btn-sm" disabled>⏸ 停一手</button>
+          </div>
+        </div>
+        <div class="layer-and-anchor-row">
+          <div class="anchor-toolbar">
+            <span class="anchor-hint">对弈模式:</span>
+            <button class="sparring-mode-btn active" data-smode="sparring">⚫ 直接落子</button>
+            <button class="sparring-mode-btn" data-smode="region" title="框选区域向教练反问">框选提问</button>
+            <button class="sparring-mode-btn" data-smode="group" title="点选大龙向教练反问">点龙提问</button>
+            <button class="sparring-mode-btn" data-smode="trial" title="连续点击 1~3 颗试下虚子（如先点刺再行棋）向教练反问">试下提问(1-3手)</button>
+            <button id="btnSparringClearAnchors" class="btn-xs">清除锚点</button>
+          </div>
+          <span id="sparringScoreTag" class="score-tag">均势 0.0 目</span>
+        </div>
+      </div>
+
+      <!-- Review Navigation & Spatial Grounding Toolbar -->
+      <div id="reviewBoardControls" class="board-controls hidden">
+        <div class="move-nav-row">
+          <button id="btnFirstMove" class="btn-sm" title="开局 (Home)">⏮</button>
+          <button id="btnPrev10" class="btn-sm" title="退10手">-10</button>
+          <button id="btnPrevMove" class="btn-sm" title="上一手 (←)">◀</button>
+          <input id="moveSlider" type="range" min="0" max="0" value="0" />
+          <span id="moveCounterLabel" class="move-counter">0 / 0</span>
+          <button id="btnNextMove" class="btn-sm" title="下一手 (→)">▶</button>
+          <button id="btnNext10" class="btn-sm" title="进10手">+10</button>
+          <button id="btnLastMove" class="btn-sm" title="终局 (End)">⏭</button>
+          <button id="btnClearOverlay" class="btn-sm warn hidden">退出变化图</button>
+        </div>
+
+        <div class="layer-and-anchor-row">
+          <div class="toggle-group">
+            <label><input type="checkbox" id="chkCandidates" checked /> AI 候选点</label>
+            <label><input type="checkbox" id="chkOwnership" /> 领地归属热图</label>
+            <label><input type="checkbox" id="chkDragons" /> 逻辑大龙强弱</label>
+          </div>
+
+          <div class="anchor-toolbar">
+            <span class="anchor-hint">空间锚点:</span>
+            <button class="anchor-btn active" data-mode="navigate">浏览</button>
+            <button class="anchor-btn" data-mode="region" title="在棋盘拖拽框选一片区域">框选区域</button>
+            <button class="anchor-btn" data-mode="group" title="点击棋盘上任一棋子选中整条逻辑大龙">点选大龙</button>
+            <button class="anchor-btn" data-mode="trial" title="连续点击 1~3 个空点标出试下序列（如先点刺再行棋）用于反问推演">试下落子(1-3手)</button>
+            <button id="btnClearAnchors" class="btn-xs">清除锚点</button>
+          </div>
+        </div>
+
+        <div class="curve-card">
+          <div class="curve-header">
+            <span>整局黑方胜率波动（KataGo 客观主模型 · 点击曲线跳至对应手数）</span>
+            <span id="currentScoreTag" class="score-tag">黑胜率 50.0%</span>
+          </div>
+          <canvas id="scoreCurveCanvas" width="560" height="76"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Contextual Module Panels -->
+    <section class="panel-column">
+
+      <!-- TAB 1: LIVE KATAGO SPARRING & REAL-TIME COACH -->
+      <div id="tab-sparring" class="tab-pane active">
+        <div class="card">
+          <div class="card-header-flex">
+            <h2>⚔️ 与 KataGo 拟人对弈 &amp; 实时教练</h2>
+            <div class="btn-row">
+              <select id="sparringModeSelect" class="select-sm" title="选择对弈起点：空盘全局、KataGo 随机生成均势中盘、或随机生成均势收官">
+                <option value="full" selected>全局对弈 (空盘)</option>
+                <option value="middlegame">中盘训练 (随机均势中盘)</option>
+                <option value="endgame">收官训练 (随机均势官子)</option>
+              </select>
+              <select id="sparringColorSelect" class="select-sm">
+                <option value="B">我执黑先行</option>
+                <option value="W">我执白后行</option>
+              </select>
+              <select id="sparringOppSelect" class="select-sm">
+                <option value="human_plus2" selected>推荐陪练：高于我 2 档 (human+2)</option>
+                <option value="human_user">同级切磋：匹配我当前档位</option>
+                <option value="human_plus4">高压冲段：高于我 4 档 (human+4)</option>
+                <option value="rank_18k">指定拟人 18k (约野狐 13k-14k)</option>
+                <option value="rank_14k">指定拟人 14k (约野狐 9k-10k)</option>
+                <option value="rank_10k">指定拟人 10k (约野狐 5k-6k)</option>
+                <option value="rank_6k">指定拟人 6k (约野狐 1k-2k)</option>
+                <option value="rank_4k">指定拟人 4k (约野狐 1d)</option>
+                <option value="objective">KataGo 全力九段 (客观主模型)</option>
+              </select>
+              <button id="btnStartSparring" class="btn-accent">🚀 开始新对局</button>
+            </div>
+          </div>
+
+          <div id="sparringStatsStrip" class="summary-strip">
+            对手由 <code>humanSL</code> 神经网络模拟真实人类棋感，身旁九段客观主脑实时点评你的每一手得失、播报对手破绽战机（绝不剧透你的下一步坐标）。
+          </div>
+
+          <div class="sparring-actions-bar">
+            <button id="btnHintL1" class="btn-sm" disabled>🧭 一级方向提示 (不剧透点)</button>
+            <button id="btnHintL2" class="btn-sm" disabled>💡 二级选点与变化提示</button>
+            <button id="btnSparringScore" class="btn-sm" disabled>🏁 数子结算</button>
+            <button id="btnSparringResign" class="btn-sm" disabled>🏳 认输</button>
+            <button id="btnSaveSparringReview" class="btn-primary hidden">📊 一键转入整局复盘</button>
+          </div>
+          <div id="sparringHintBox" class="hint-banner hidden"></div>
+        </div>
+
+        <!-- Live 4D Score Bill -->
+        <div id="sparringBillCard" class="card bill-card hidden">
+          <h3>实时四维目数账单（中国规则 · 黑方视角）</h3>
+          <div id="sparringBillGrid" class="bill-grid"></div>
+        </div>
+
+        <!-- Real-Time Coach Feed -->
+        <div id="sparringCoachCard" class="card">
+          <div class="card-header-flex">
+            <h3>🎙️ 实时教练跟盘解说（全量经 Validator 防幻觉门禁校验）</h3>
+            <span id="sparringLiveStatus" class="muted-sm">就绪</span>
+          </div>
+          <div id="sparringCoachHiddenNotice" class="empty-tip hidden">
+            🙈 实时教练解说界面已隐藏（后台仍在正常分析并记录每一手点评，随时勾选左侧「显示实时解说」即可立即展开查看）。
+          </div>
+          <div id="sparringCoachFeed" class="coach-feed">
+            <div class="empty-tip">点击上方「🚀 开始新对局」，直接在左侧棋盘点击空点落子，教练将在每回合实时诊断你的着法并解读对手意图。</div>
+          </div>
+        </div>
+
+        <!-- Inline Q&A during Live Sparring -->
+        <div class="card qa-card">
+          <div class="card-header-flex">
+            <h3>💬 对弈中原地反问教练</h3>
+            <span id="sparringAnchorsLabel" class="muted-sm">默认针对当前实战盘面</span>
+          </div>
+          <div id="sparringQaList" class="qa-chat-list" style="max-height:190px"></div>
+          <form id="sparringQaForm" class="qa-input-row">
+            <input
+              id="sparringQaInput"
+              type="text"
+              placeholder="对局中随时提问，如：我目前落后多少目？点选大龙问：这块棋活了吗？"
+              autocomplete="off"
+              disabled
+            />
+            <button id="btnSparringQaSend" type="submit" class="btn-primary" disabled>提问求证</button>
+          </form>
+        </div>
+      </div>
+
+      <!-- TAB 2: FOX REVIEW & SOCRATIC Q&A -->
+      <div id="tab-review" class="tab-pane hidden">
+        <div class="card import-card">
+          <div class="card-header-flex">
+            <h2>📊 野狐双视角复盘</h2>
+            <div class="btn-row">
+              <button id="btnLoadDemoSgf" class="btn-accent">⚡ 一键载入野狐实测样本 (KM[375])</button>
+              <label class="btn-outline file-label">
+                📂 导入野狐 SGF
+                <input type="file" id="sgfFileInput" accept=".sgf" hidden />
+              </label>
+              <select id="savedGamesSelect" class="select-sm">
+                <option value="">历史复盘记录...</option>
+              </select>
+            </div>
+          </div>
+          <div id="reviewSummaryBar" class="summary-strip">
+            导入野狐分先 SGF 或对弈完赛棋谱，自动计算「客观目数亏损 vs 同段位实战亏损」，并支持四段式防幻觉反问。
+          </div>
+        </div>
+
+        <div id="scoreBillCard" class="card bill-card hidden">
+          <h3>四维目数账单（中国规则 · 黑方视角）</h3>
+          <div id="scoreBillGrid" class="bill-grid"></div>
+        </div>
+
+        <div class="card">
+          <h3>关键失误排行（按客观目数损失排序）</h3>
+          <div id="blundersList" class="blunders-list">
+            <div class="empty-tip">暂无对局数据，点击右上角「一键载入野狐实测样本」立即体验。</div>
+          </div>
+        </div>
+
+        <div class="card qa-card">
+          <div class="card-header-flex">
+            <h3>反问式教学（四段式证据归约 + 防幻觉门禁）</h3>
+            <span id="qaBranchBadge" class="pill-branch">节点: root</span>
+          </div>
+
+          <div id="activeAnchorsBar" class="anchors-bar">
+            当前锚点：<span class="muted-sm">默认自动绑定「当前实战手 + 引擎推荐手」（如需问远端区域请用左侧框选/点选）</span>
+          </div>
+
+          <div class="quick-prompts">
+            <button class="chip-q" data-q="我这步棋亏在哪？为什么不如推荐选点？">这步棋亏在哪？</button>
+            <button class="chip-q" data-q="我明明没落后多少吧？差在哪？">我明明没落后吧？</button>
+            <button class="chip-q" data-q="这块棋目前活了吗？需要补吗？">点选大龙：活了吗？</button>
+            <button class="chip-q" data-q="这片区域根本围不住多少目吧？">框选区域：围不住吧？</button>
+          </div>
+
+          <div id="qaChatList" class="qa-chat-list"></div>
+
+          <form id="qaForm" class="qa-input-row">
+            <input
+              id="qaInput"
+              type="text"
+              placeholder="针对当前局面反问，例如：为什么不能直接冲？如果下在 K10 呢？"
+              autocomplete="off"
+            />
+            <button type="submit" class="btn-primary">反问求证</button>
+          </form>
+        </div>
+      </div>
+
+      <!-- TAB 3: JOSEKI LAB -->
+      <div id="tab-joseki" class="tab-pane hidden">
+        <div class="card">
+          <div class="card-header-flex">
+            <h2>📖 定式实验室（理解意图 + 知道脱先边界）</h2>
+            <div class="btn-row">
+              <select id="josekiLevelFilter" class="select-sm">
+                <option value="">全部段位</option>
+                <option value="12k-5k">12k–5k 必会最小集</option>
+                <option value="9k-3k">9k–3k 小目常用集</option>
+                <option value="5k-1d">5k–1d 进阶简明集</option>
+              </select>
+              <button id="btnJosekiExploreMode" class="btn-sm active">变化树讲解</button>
+              <button id="btnJosekiRecallMode" class="btn-sm">无提示默写</button>
+            </div>
+          </div>
+          <p class="muted-sm">注：严格排除大雪崩、大斜、妖刀三大 1d 以下有害大型套路。</p>
+
+          <div id="josekiCatalogList" class="joseki-list"></div>
+
+          <div id="josekiNodeCard" class="joseki-node-card hidden"></div>
+        </div>
+      </div>
+
+      <!-- TAB 4: WEEKLY REPORT, CALIBRATION & CONFIG -->
+      <div id="tab-report" class="tab-pane hidden">
+        <div class="card">
+          <div class="card-header-flex">
+            <h2>野狐段位 ↔ humanSL 最大对数似然校准 (MLE)</h2>
+            <button id="btnRunCalibration" class="btn-accent">运行 MLE 对数似然校准</button>
+          </div>
+          <p class="muted-sm">基于你导入棋谱的真实中盘选点计算 log P(move | state)，校准后将自动作为 KataGo 拟人陪练的基准水平。</p>
+          <div id="calibrationResultBox" class="cal-box">
+            点击右上角按钮根据已导入的野狐实战棋谱自动校准最匹配的 humanSL 策略档位。
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header-flex">
+            <h2>7 天训练周报（复盘 + KataGo 对弈综合诊断）</h2>
+            <button id="btnRefreshReport" class="btn-sm">重新生成周报</button>
+          </div>
+          <div id="weeklyReportBox">加载中...</div>
+        </div>
+
+        <div class="card">
+          <h3>系统配置（LLM 私教 API 持久化配置 · 兼容 OpenAI / DeepSeek / 通义 / 智谱 / Gemini）</h3>
+          <form id="settingsForm" class="settings-grid" autocomplete="off">
+            <label>昵称 <input type="text" id="cfgUserName" value="Player" autocomplete="off" /></label>
+            <label>当前野狐段位
+              <select id="cfgFoxRank">
+                <option value="18k">18k</option>
+                <option value="17k">17k</option>
+                <option value="16k">16k</option>
+                <option value="15k">15k</option>
+                <option value="14k">14k</option>
+                <option value="13k">13k</option>
+                <option value="12k" selected>12k</option>
+                <option value="11k">11k</option>
+                <option value="10k">10k</option>
+                <option value="9k">9k</option>
+                <option value="8k">8k</option>
+                <option value="7k">7k</option>
+                <option value="6k">6k</option>
+                <option value="5k">5k</option>
+                <option value="4k">4k</option>
+                <option value="3k">3k</option>
+                <option value="2k">2k</option>
+                <option value="1k">1k</option>
+                <option value="1d">1d</option>
+                <option value="2d">2d</option>
+                <option value="3d">3d</option>
+                <option value="4d">4d</option>
+                <option value="5d">5d</option>
+                <option value="6d">6d</option>
+                <option value="7d">7d</option>
+                <option value="8d">8d</option>
+                <option value="9d">9d</option>
+              </select>
+            </label>
+            <label>LLM Base URL <input type="text" id="cfgLlmBaseUrl" placeholder="如 https://api.deepseek.com/v1" autocomplete="off" /></label>
+            <label>LLM API Key
+              <div class="secret-input-wrap">
+                <input
+                  type="text"
+                  id="cfgLlmApiKey"
+                  class="masked-secret"
+                  placeholder="输入 Key 后自动持久化到 data/llm_config.json"
+                  autocomplete="off"
+                  autocapitalize="off"
+                  autocorrect="off"
+                  spellcheck="false"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                />
+                <button type="button" id="btnToggleKeyMask" class="btn-xs" title="显示/隐藏">👁</button>
+              </div>
+            </label>
+            <label>归约快模型 <input type="text" id="cfgFastModel" value="gpt-4o-mini" /></label>
+            <label>讲解渲染模型 <input type="text" id="cfgRenderModel" value="gpt-4o-mini" /></label>
+            <label style="grid-column: span 2">
+              实战对弈 LLM 触发策略（反问讨论在配置 Key 后始终优先使用 LLM）
+              <select id="cfgSparringLlmMode" class="select-sm" style="margin-top:4px;padding:7px 10px">
+                <option value="key_moves">关键手触发 LLM 精讲（推荐：失误/妙手/明显次选/对手战机）</option>
+                <option value="every_move">每手棋全部触发 LLM 精讲</option>
+                <option value="off">实战对弈仅用本地模板（仅反问讨论用 LLM）</option>
+              </select>
+            </label>
+            <div class="settings-actions">
+              <button type="submit" class="btn-primary">保存并持久化配置</button>
+              <button type="button" id="btnTestLlm" class="btn-sm">🔌 测试 LLM 连通性</button>
+              <span id="cfgSaveMsg" class="muted-sm"></span>
+            </div>
+          </form>
+        </div>
+      </div>
+
+    </section>
+  </main>
+
+  <script src="/board-canvas.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

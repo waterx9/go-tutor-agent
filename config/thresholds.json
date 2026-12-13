@@ -1,0 +1,48 @@
+{
+  "features": {
+    "suicide_min_stones": 3,
+    "suicide_own_before_min": 0.3,
+    "suicide_own_after_max": -0.6,
+    "suicide_min_loss": 8.0,
+    "missed_kill_own_after_max": -0.6,
+    "missed_kill_min_loss": 8.0,
+    "save_dead_own_before_max": -0.75,
+    "save_dead_own_after_max": -0.6,
+    "save_dead_min_loss": 5.0,
+    "missed_cut_min_loss": 6.0,
+    "slow_move_max_move_no": 120,
+    "slow_move_min_loss": 4.5,
+    "endgame_min_move_no": 130,
+    "endgame_min_loss": 2.5,
+    "wrong_dir_max_move_no": 80,
+    "wrong_dir_manhattan_min": 8,
+    "wrong_dir_min_loss": 3.5
+  },
+  "dragon": {
+    "alive_ownership_min": 0.75,
+    "dead_ownership_max": -0.70,
+    "soft_connect_manhattan_max": 2
+  },
+  "sparring": {
+    "good_move_max_loss": 1.2,
+    "slight_loss_max": 4.0,
+    "blunder_min_loss": 4.0,
+    "big_blunder_min_loss": 8.0,
+    "brilliant_beat_human_min": 2.5,
+    "opponent_opportunity_min_loss": 4.5,
+    "ai_self_blunder_cap_mu": 14.0
+  },
+  "verdict": {
+    "territory_high": 8.0,
+    "territory_low": 3.0,
+    "move_diff_clear": 4.0,
+    "move_diff_equal": 1.5
+  },
+  "banned_terms": [
+    "大雪崩",
+    "大斜定式",
+    "大斜",
+    "妖刀定式",
+    "妖刀"
+  ]
+}

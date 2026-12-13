@@ -1,0 +1,19 @@
+# Sensitive local credentials & runtime database
+data/llm_config.json
+data/app.db
+data/app.db-shm
+data/app.db-wal
+
+# Large KataGo binaries, weights, logs, local GPU config & tuning cache
+data/engine/analysis_trt.cfg
+data/engine/*.exe
+data/engine/*.dll
+data/engine/*.bin.gz
+data/engine/*.zip
+data/engine/katago_logs/
+data/engine/KataGoData/
+
+# OS & Node artifacts
+node_modules/
+.DS_Store
+Thumbs.db
