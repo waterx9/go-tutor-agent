@@ -1043,7 +1043,10 @@
       await onGameReviewed(data.report);
     });
 
-    document.getElementById('btnFirstMove').addEventListener('click', () => jumpToMove(0));
+    document.getElementById('btnFirstMove').addEventListener('click', () => {
+      const minMove = (state.currentGame && state.currentGame.start_move_no) || 0;
+      jumpToMove(minMove);
+    });
     document.getElementById('btnPrev10').addEventListener('click', () => jumpToMove(state.currentMoveNo - 10));
     document.getElementById('btnPrevMove').addEventListener('click', () => jumpToMove(state.currentMoveNo - 1));
     document.getElementById('btnNextMove').addEventListener('click', () => jumpToMove(state.currentMoveNo + 1));
@@ -1087,9 +1090,10 @@
 
       // Priority 2: Normal main-game navigation in Review tab
       if (state.activeTab !== 'review' || !state.currentGame) return;
+      const minMove = state.currentGame.start_move_no || 0;
       if (e.key === 'ArrowLeft') jumpToMove(state.currentMoveNo - 1);
       if (e.key === 'ArrowRight') jumpToMove(state.currentMoveNo + 1);
-      if (e.key === 'Home') jumpToMove(0);
+      if (e.key === 'Home') jumpToMove(minMove);
       if (e.key === 'End') jumpToMove(state.currentGame.total_moves);
     });
 
@@ -1126,7 +1130,9 @@
       if (!state.currentGame) return;
       const rect = curveCanvas.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      jumpToMove(Math.round(ratio * state.currentGame.total_moves));
+      const minMove = state.currentGame.start_move_no || 0;
+      const span = Math.max(0, state.currentGame.total_moves - minMove);
+      jumpToMove(minMove + Math.round(ratio * span));
     });
   }
 
@@ -1150,7 +1156,10 @@
     document.getElementById('qaChatList').innerHTML = '';
 
     await loadGamesDropdown();
-    document.getElementById('moveSlider').max = String(report.total_moves);
+    const minMove = report.start_move_no || 0;
+    const slider = document.getElementById('moveSlider');
+    slider.min = String(minMove);
+    slider.max = String(report.total_moves);
 
     const s = report.summary;
     const josekiText =
@@ -1221,7 +1230,8 @@
   async function jumpToMove(moveNo) {
     if (!state.currentGame) return;
     exitVariationPreview({ restoreBoard: false });
-    const clamped = Math.max(0, Math.min(state.currentGame.total_moves, moveNo));
+    const minMove = state.currentGame.start_move_no || 0;
+    const clamped = Math.max(minMove, Math.min(state.currentGame.total_moves, moveNo));
     if (clamped !== state.currentMoveNo) {
       state.qaId = null;
       state.targetNodeId = null;
@@ -1330,8 +1340,10 @@
     });
     ctx.stroke();
 
-    // Current move vertical cursor
-    const curX = (state.currentMoveNo / Math.max(1, curve.length - 1)) * w;
+    // Current move vertical cursor (aligned to start_move_no for middlegame/endgame training!)
+    const minMove = state.currentGame.start_move_no || 0;
+    const curIdx = Math.max(0, state.currentMoveNo - minMove);
+    const curX = (curIdx / Math.max(1, curve.length - 1)) * w;
     ctx.strokeStyle = '#f59e0b';
     ctx.lineWidth = 1.6;
     ctx.beginPath();

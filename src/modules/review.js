@@ -18,7 +18,8 @@ async function importAndReviewSgf(db, engine, {
   userId = 'user_default',
   userColorOverride = null,
   maxPoints = 5,
-  depth = 'fast'
+  depth = 'fast',
+  startMoveNo = 0
 }) {
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) || {
     id: userId,
@@ -79,23 +80,44 @@ async function importAndReviewSgf(db, engine, {
     });
   }
 
-  // Evaluate positions to build full scoreLead curve & detect user mistakes
-  const scoreCurve = [{ move: 0, scoreLeadBlack: Number((-parsed.komi).toFixed(2)), winrateBlack: 0.5 }];
+  // Evaluate positions starting from effectiveStartMove (move before user's 1st move in middlegame/endgame training!)
+  const effectiveStartMove = Math.max(0, Math.min(snapshots.length, Number(startMoveNo) || 0));
+  const scoreCurve = [];
   const evalCacheByMove = new Map();
 
-  // Root eval
-  const rootEval = await engine.analyze({
-    board: new GoBoard(),
-    komi: parsed.komi,
-    visits: 40,
-    profile: 'objective',
-    includeOwnership: true,
-    positionId: `${gameId}_m0`
-  });
-  evalCacheByMove.set(0, rootEval);
-  scoreCurve[0] = { move: 0, scoreLeadBlack: rootEval.scoreLead, winrateBlack: rootEval.winrate };
+  if (effectiveStartMove === 0) {
+    const rootEval = await engine.analyze({
+      board: new GoBoard(),
+      komi: parsed.komi,
+      visits: 40,
+      profile: 'objective',
+      includeOwnership: true,
+      positionId: `${gameId}_m0`
+    });
+    evalCacheByMove.set(0, rootEval);
+    scoreCurve.push({ move: 0, scoreLeadBlack: rootEval.scoreLead, winrateBlack: rootEval.winrate });
+  } else {
+    const startSnap = snapshots[effectiveStartMove - 1];
+    const startEval = await engine.analyze({
+      board: startSnap.boardAfter,
+      komi: parsed.komi,
+      visits: visitsObj,
+      profile: 'objective',
+      includeOwnership: true,
+      positionId: startSnap.posIdAfter
+    });
+    evalCacheByMove.set(effectiveStartMove, startEval);
+    scoreCurve.push({
+      move: effectiveStartMove,
+      color: startSnap.color,
+      coord: startSnap.coord,
+      scoreLeadBlack: startEval.scoreLead,
+      winrateBlack: startEval.winrate
+    });
+  }
 
   for (const snap of snapshots) {
+    if (snap.moveNo <= effectiveStartMove) continue;
     const ev = await engine.analyze({
       board: snap.boardAfter,
       komi: parsed.komi,
@@ -123,6 +145,7 @@ async function importAndReviewSgf(db, engine, {
   const timeFlags = [];
 
   for (const snap of snapshots) {
+    if (snap.moveNo <= effectiveStartMove) continue;
     if (snap.color === userColor) {
       userMoveCount++;
       const evalBefore = evalCacheByMove.get(snap.moveNo - 1);
@@ -346,6 +369,7 @@ async function importAndReviewSgf(db, engine, {
     black_rank: parsed.blackRank,
     white_rank: parsed.whiteRank,
     komi: parsed.komi,
+    start_move_no: effectiveStartMove,
     total_moves: snapshots.length,
     played_at: parsed.playedAt,
     time_diagnostics: {

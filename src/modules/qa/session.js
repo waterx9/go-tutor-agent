@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const { GoBoard } = require('../../go/board');
+const { analyzeBoard } = require('../../go/analyzer');
 const { reduceQuestionToProposition } = require('./reducer');
 const { gatherEvidenceAndAdjudicate } = require('./planner');
 const { renderExplanation } = require('./renderer');
@@ -341,6 +342,12 @@ async function _buildSessionBoard(db, engine, gameId, rootMove, branchState, cus
     includeOwnership: false
   });
   const bestCoord = (quickEval.moveInfos && quickEval.moveInfos[0] && quickEval.moveInfos[0].move) || 'PASS';
+  const { dragons } = analyzeBoard(board, null);
+  const topCandidates = (quickEval.moveInfos || []).slice(0, 3).map((m) => ({
+    move: m.move,
+    scoreLead: m.scoreLead,
+    prior_pct: Math.round((m.prior || 0) * 100)
+  }));
 
   return {
     board,
@@ -349,7 +356,9 @@ async function _buildSessionBoard(db, engine, gameId, rootMove, branchState, cus
     implicitContext: {
       playedCoord: nextPlayedCoord,
       bestCoord,
-      userColor
+      userColor,
+      dragons,
+      topCandidates
     }
   };
 }

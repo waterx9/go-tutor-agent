@@ -3,7 +3,21 @@ const { isValidCoord, coordToXY, oppositeColor } = require('../../go/board');
 const { analyzeBoard, findDragonAtPoint, getRegionStats } = require('../../go/analyzer');
 const { decomposeScoreLead } = require('../../go/features');
 const { computeVariationTacticalDiff, classifyGlobalStrategy, manhattan } = require('../../go/tactical_diff');
+const { buildSemanticDragonCatalog } = require('./reducer');
 const thresholds = require('../../../config/thresholds.json');
+
+function _formatHumanDragonName(dragon, catalogEntry = null) {
+  if (!dragon) return '该棋块';
+  const colorZh = dragon.color === 'B' ? '黑棋' : '白棋';
+  const cnt = dragon.stones_count || (dragon.stones ? dragon.stones.length : 0);
+  if (catalogEntry) {
+    const loc = catalogEntry.position_role && catalogEntry.position_role !== catalogEntry.zone
+      ? `${catalogEntry.zone}${catalogEntry.position_role}`
+      : catalogEntry.zone;
+    return `${loc}${cnt}子${colorZh}`;
+  }
+  return `${cnt}子${colorZh}`;
+}
 
 /**
  * Pick a guaranteed distinct alternative move (never identical to `primaryMove`).
@@ -141,6 +155,8 @@ async function gatherEvidenceAndAdjudicate(db, engine, {
   }
 
   const { dragons } = analyzeBoard(board, baseAnalysis.ownership_grid);
+  const dragonCatalog = buildSemanticDragonCatalog(dragons, { bestCoord: bestInfo.move });
+  const catalogById = new Map(dragonCatalog.map((c) => [c.dragon_id, c]));
   const vCfg = thresholds.verdict;
 
   // Perspective metadata: default to user's side unless user explicitly asked about opponent/specific color
@@ -207,12 +223,16 @@ async function gatherEvidenceAndAdjudicate(db, engine, {
     const regionAnchor = (proposition.anchors || []).find((a) => a.kind === 'region') || {
       points: []
     };
-    toolCalls.push({ tool: 'board.get_region_stats', args: { points_count: (regionAnchor.points || []).length } });
-    const stats = getRegionStats(board, baseAnalysis.ownership_grid, dragons, regionAnchor.points, perspectiveColor);
+    const regionColor = regionAnchor.target_color || perspectiveColor;
+    const regionSideZh = regionColor === 'B' ? '黑方' : '白方';
+    toolCalls.push({ tool: 'board.get_region_stats', args: { points_count: (regionAnchor.points || []).length, color: regionColor } });
+    const stats = getRegionStats(board, baseAnalysis.ownership_grid, dragons, regionAnchor.points, regionColor);
     registerCoords(regionAnchor.points);
 
     addEvidence('region_stats', {
       label: regionAnchor.label || '框选区域',
+      region_color: regionColor,
+      region_side_zh: regionSideZh,
       points_count: stats.points_count,
       ownership_sum: stats.ownership_sum,
       contested_pts: stats.contested_pts,
@@ -264,8 +284,10 @@ async function gatherEvidenceAndAdjudicate(db, engine, {
           ? '已死残子'
           : '未安定弱棋';
 
+    const dragonNameZh = _formatHumanDragonName(dragon, catalogById.get(dragon.dragon_id));
     addEvidence('dragon_state', {
       dragon_id: dragon.dragon_id,
+      dragon_name_zh: dragonNameZh,
       color: dragon.color,
       stones_count: dragon.stones_count,
       min_liberties: dragon.min_liberties,
@@ -636,6 +658,104 @@ async function gatherEvidenceAndAdjudicate(db, engine, {
     } else {
       verdict = 'suboptimal';
     }
+  }
+
+  // Execute Multi-Tool secondary evidence gatherers in parallel (compound questions & counterfactual fear check!)
+  const secTools = Array.isArray(proposition.secondary_tools) ? proposition.secondary_tools.slice(0, 2) : [];
+  if (secTools.length > 0) {
+    await Promise.all(
+      secTools.map(async (st) => {
+        if (st.tool === 'check_dragon') {
+          const d = findDragonAtPoint(dragons, st.point) || dragons.find((x) => x.dragon_id === st.dragon_id);
+          if (!d) return;
+          toolCalls.push({ tool: 'multi.check_dragon', args: { dragon_id: d.dragon_id } });
+          registerCoords(d.stones.slice(0, 4));
+          registerCoords(d.cut_points || []);
+          const statusZh = d.status === 'alive_strong' ? '安定活棋' : d.status === 'dead' ? '已死残子' : '未安定弱棋';
+          const dNameZh = _formatHumanDragonName(d, catalogById.get(d.dragon_id));
+          addEvidence('extra_dragon_state', {
+            label: st.label || dNameZh,
+            dragon_id: d.dragon_id,
+            dragon_name_zh: dNameZh,
+            color: d.color,
+            stones_count: d.stones_count,
+            min_liberties: d.min_liberties,
+            ownership_pct: Math.round(((d.ownership + 1) / 2) * 100),
+            status: d.status,
+            status_zh: statusZh,
+            cut_points_count: (d.cut_points || []).length
+          });
+        } else if (st.tool === 'verify_tenuki_fear') {
+          const d = findDragonAtPoint(dragons, st.point) || dragons.find((x) => x.dragon_id === st.dragon_id);
+          if (!d) return;
+          toolCalls.push({ tool: 'multi.verify_tenuki_fear', args: { dragon_id: d.dragon_id } });
+          // Pick a tenuki move far (>5) from dragon `d` (preferring bestInfo.move if far, else a distant candidate)
+          const isFarFromDragon = (coord) => {
+            if (!coord || coord === 'PASS') return false;
+            return d.stones.every((s) => manhattan(s, coord) > 5);
+          };
+          let tenukiMove = isFarFromDragon(bestInfo.move) ? bestInfo.move : null;
+          if (!tenukiMove) {
+            const farCand = (baseAnalysis.moveInfos || []).find(
+              (m) => isFarFromDragon(m.move) && board.isLegal(board.toPlay, m.move)
+            );
+            tenukiMove = farCand ? farCand.move : bestInfo.move;
+          }
+          if (!tenukiMove || tenukiMove === 'PASS' || !board.isLegal(board.toPlay, tenukiMove)) return;
+
+          const simTenuki = board.clone();
+          simTenuki.play(board.toPlay, tenukiMove);
+          const afterTenuki = await engine.analyze({
+            board: simTenuki,
+            komi,
+            visits: 70,
+            profile: 'objective',
+            includeOwnership: true
+          });
+          const oppReply = (afterTenuki.moveInfos && afterTenuki.moveInfos[0] && afterTenuki.moveInfos[0].move) || 'PASS';
+          registerCoords([tenukiMove, oppReply]);
+          const oppAttacksDragon = oppReply !== 'PASS' && d.stones.some((s) => manhattan(s, oppReply) <= 3);
+
+          const { dragons: dragonsAfter } = analyzeBoard(simTenuki, afterTenuki.ownership_grid);
+          const dAfter = dragonsAfter.find((x) => x.color === d.color && x.stones.some((s) => d.stones.includes(s))) || d;
+          const ownPctAfter = Math.round(((dAfter.ownership + 1) / 2) * 100);
+          const statusAfterZh =
+            dAfter.status === 'alive_strong' ? '安定活棋' : dAfter.status === 'dead' ? '濒死/被杀' : '未安定弱棋';
+          const fearJustified = dAfter.status !== 'alive_strong' || oppAttacksDragon;
+
+          const summaryZh = fearJustified
+            ? `脱先反事实核验：若脱先走 ${tenukiMove}，对手紧逼 ${oppReply} 后该棋块仍处于「${statusAfterZh}」（存活归属率仅 ${ownPctAfter}%），你的担忧有充分依据，局部确实不可轻视`
+            : `脱先反事实核验：即使脱先走 ${tenukiMove}，该棋块依然保持「${statusAfterZh}」（存活归属率 ${ownPctAfter}%），你担心的被杀/冲断风险并不成立`;
+
+          const dNameZh = _formatHumanDragonName(d, catalogById.get(d.dragon_id));
+          addEvidence('tenuki_fear_check', {
+            label: st.label || dNameZh,
+            dragon_id: d.dragon_id,
+            dragon_name_zh: dNameZh,
+            tenuki_move: tenukiMove,
+            opp_reply_after_tenuki: oppReply,
+            opp_attacks_dragon: oppAttacksDragon,
+            tenuki_ownership_pct: ownPctAfter,
+            tenuki_status: dAfter.status,
+            tenuki_status_zh: statusAfterZh,
+            fear_justified: fearJustified,
+            summary_zh: summaryZh
+          });
+        } else if (st.tool === 'check_region' && Array.isArray(st.points) && st.points.length > 0) {
+          const rColor = st.target_color || perspectiveColor;
+          const rSideZh = rColor === 'B' ? '黑方' : '白方';
+          toolCalls.push({ tool: 'multi.check_region', args: { zone: st.zone, color: rColor } });
+          const rStats = getRegionStats(board, baseAnalysis.ownership_grid, dragons, st.points, rColor);
+          addEvidence('extra_region_stats', {
+            label: st.zone || '附加区域',
+            region_color: rColor,
+            region_side_zh: rSideZh,
+            ownership_sum: rStats.ownership_sum,
+            contested_pts: rStats.contested_pts
+          });
+        }
+      })
+    );
   }
 
   const list = Array.from(byId.values()).map((e) => ({

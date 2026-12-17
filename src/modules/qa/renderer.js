@@ -63,8 +63,9 @@ async function renderExplanation({
           const fullVars = _ensureFullVariationPvs(check.variations, evidenceBundle);
           return {
             ...check,
+            rendered_text: _humanizeInternalIds(check.rendered_text, evidenceBundle),
             variations: fullVars,
-            title: candidateJson.title || '局面解析',
+            title: _humanizeInternalIds(candidateJson.title || '局面解析', evidenceBundle),
             verdict,
             source: 'llm_validated'
           };
@@ -78,6 +79,11 @@ async function renderExplanation({
 
   // Deterministic Slot-Template Renderer (100% Validator-compliant, zero latency overhead)
   const detJson = buildDeterministicSlotOutput(proposition, verdict, evidenceBundle);
+  const extraClause = _buildMultiToolSlotSuffix(evidenceBundle);
+  if (extraClause.text) {
+    detJson.template = `${detJson.template} ${extraClause.text}`;
+    detJson.used_evidence = Array.from(new Set([...(detJson.used_evidence || []), ...extraClause.evIds]));
+  }
   const check = validateRenderedOutput(detJson, evidenceBundle);
   if (!check.ok) {
     return {
@@ -101,11 +107,65 @@ async function renderExplanation({
   };
 }
 
+function _humanizeInternalIds(text, evidenceBundle) {
+  if (!text) return text;
+  const map = new Map();
+  for (const ev of (evidenceBundle && evidenceBundle.byId ? evidenceBundle.byId.values() : [])) {
+    const d = ev.data || {};
+    if (d.dragon_id && d.dragon_name_zh) {
+      map.set(d.dragon_id, d.dragon_name_zh);
+    }
+  }
+  return String(text).replace(/\b[DC]_[BW]_\d+\b/g, (id) => {
+    if (map.has(id)) return map.get(id);
+    const side = id.includes('_B_') ? '黑棋' : '白棋';
+    return `该${side}棋块`;
+  });
+}
+
+function _stripInternalDragonId(data) {
+  if (!data || typeof data !== 'object') return data;
+  const copy = { ...data };
+  delete copy.dragon_id;
+  return copy;
+}
+
 function _findEvByKind(evidenceBundle, kind) {
   for (const ev of evidenceBundle.byId.values()) {
     if (ev.kind === kind) return ev;
   }
   return null;
+}
+
+function _buildMultiToolSlotSuffix(evidenceBundle) {
+  const parts = [];
+  const evIds = [];
+  for (const ev of evidenceBundle.byId.values()) {
+    const d = ev.data || {};
+    if (ev.kind === 'tenuki_fear_check') {
+      evIds.push(ev.id);
+      if (d.fear_justified) {
+        parts.push(
+          `【担忧核验】若脱先走 ${d.tenuki_move}，对手紧逼 ${d.opp_reply_after_tenuki} 后该棋块（${d.label}）仍处于「${d.tenuki_status_zh}」（存活归属率仅 {{${ev.id}.tenuki_ownership_pct}}%），你的担忧有充分依据。`
+        );
+      } else {
+        parts.push(
+          `【担忧核验】即使脱先走 ${d.tenuki_move}，该棋块（${d.label}）依然保持「${d.tenuki_status_zh}」（存活归属率 {{${ev.id}.tenuki_ownership_pct}}%），你担心的被杀/被断风险并不成立。`
+        );
+      }
+    } else if (ev.kind === 'extra_dragon_state') {
+      evIds.push(ev.id);
+      parts.push(
+        `【附加棋块状态】${d.label}当前判定为「${d.status_zh}」（存活归属率 {{${ev.id}.ownership_pct}}%，最薄处 {{${ev.id}.min_liberties}} 气）。`
+      );
+    } else if (ev.kind === 'extra_region_stats') {
+      evIds.push(ev.id);
+      parts.push(
+        `【附加区域评估】${d.label}的${d.region_side_zh}实地归属度净值约为 {{${ev.id}.ownership_sum}} 目。`
+      );
+    }
+  }
+  return { text: parts.join(' '), evIds };
 }
 
 function _deduplicateVariations(variations) {
@@ -157,13 +217,14 @@ function buildDeterministicSlotOutput(proposition, verdict, evidenceBundle) {
       { id: 'VAR_1', moves: d2.pv, label: '引擎推荐主变' }
     ];
 
+    const targetSideZh = d1.region_side_zh || p.perspective_side_zh;
     let leadText;
     if (verdict === 'user_right') {
-      leadText = `站在${subjectLabel}视角，你的判断是对的——这片区域目前确实很难围出大空，归属度净值只有 {{${ev1.id}.ownership_sum}} 目（其中仍有未定型交叉点）。`;
+      leadText = `站在${subjectLabel}视角，你的判断基本准确——这片区域（${d1.label}）${targetSideZh}归属度净值约为 {{${ev1.id}.ownership_sum}} 目。`;
     } else if (verdict === 'user_wrong') {
-      leadText = `站在${subjectLabel}视角，你的直觉偏悲观了——引擎归属度评估显示这片区域实际能稳定产出 {{${ev1.id}.ownership_sum}} 目实地，成空效率相当可观。`;
+      leadText = `站在${subjectLabel}视角，你的直觉略有偏差——引擎归属度评估显示这片区域（${d1.label}）${targetSideZh}实际能稳定产出 {{${ev1.id}.ownership_sum}} 目实地。`;
     } else {
-      leadText = `站在${subjectLabel}视角，你的感觉对了一半——这片区域并非完全围不住，但会被压缩，预计能成空 {{${ev1.id}.ownership_sum}} 目左右。`;
+      leadText = `站在${subjectLabel}视角，你的感觉对了一半——这片区域（${d1.label}）并未完全定型，${targetSideZh}预计能成空 {{${ev1.id}.ownership_sum}} 目左右。`;
     }
 
     return {
@@ -191,8 +252,9 @@ function buildDeterministicSlotOutput(proposition, verdict, evidenceBundle) {
       body = `这块棋目前处于「${d1.status_zh}」状态（存活归属率 {{${ev1.id}.ownership_pct}}%，最薄棋串仅 {{${ev1.id}.min_liberties}} 气），攻防尚未定型。${nextMoveGuidance(d1.best_move, p.perspective_next_move)}。`;
     }
 
+    const displayName = d1.dragon_name_zh || '该棋块';
     return {
-      title: `逻辑大龙死活与强弱诊断（${d1.dragon_id} · ${p.perspective_side_zh}视角）`,
+      title: `棋块死活与强弱诊断（${displayName} · ${p.perspective_side_zh}视角）`,
       verdict,
       used_evidence: [ev1.id],
       variations,
@@ -349,10 +411,14 @@ async function callLlmSlotRenderer({
 }) {
   const facts = {};
   let tacticalDiff = null;
+  const multiToolFindings = [];
   for (const [id, ev] of evidenceBundle.byId.entries()) {
-    facts[id] = ev.data;
+    const cleanData = _stripInternalDragonId(ev.data);
+    facts[id] = cleanData;
     if (ev.kind === 'tactical_diff') {
-      tacticalDiff = ev.data;
+      tacticalDiff = cleanData;
+    } else if (['tenuki_fear_check', 'extra_dragon_state', 'extra_region_stats'].includes(ev.kind)) {
+      multiToolFindings.push({ id, kind: ev.kind, data: cleanData });
     }
   }
 
@@ -375,7 +441,7 @@ async function callLlmSlotRenderer({
 
   const sysPrompt = [
     `你是一位面向野狐 ${userFoxRank} 棋友的资深职业围棋私教，请采用「三段式深度教练讲解」（约150-300字）：`,
-    '【第1段·直击思路】先直接回应棋友的具体设想（如先手点刺、次序选择、弃取判断），点明结论与视角。',
+    '【第1段·直击思路】先用一句话精准回应 USER_HYPOTHESIS（直接证实或打消棋友的具体设想与担忧，如“你担心脱先会被杀/冲断，实测结果是……”），点明结论与视角；若存在 MULTI_TOOL_FINDINGS（如脱先担忧核验、附加棋块状态或附加区域评估），务必全部串联回应，绝不遗漏棋友的任何一层问题！',
     '【第2段·棋理拆解】必须结合 TACTICAL_DIFF 与 FACTS 中的客观棋理证据讲透“为什么”——例如对手会局部应还是脱先反击、是否帮对手补断/撞厚、是否保留味道、棋形缺陷或手筋（双打吃/倒扑/征子/枷吃/挖/渡过/破眼/弃子腾挪）、九宫格区域得失、大局模样与打入/浅削时机（敌厚宜浅削/己弱莫深打/实空领先浅削控局/实空落后打入破空或拼模样）、取地与取势的权衡、官子双先/逆收价值、人类段位可达性等，切忌只报枯燥目数！',
     '【第3段·变化对比】清晰区分 VAR_1 与 VAR_2 各自代表什么方案及关键分叉，严禁输出两条完全相同的变化图！',
     perspectiveRule,
@@ -386,6 +452,7 @@ async function callLlmSlotRenderer({
     '3. 变化线 id 必须以 VAR_ 开头（如 VAR_1、VAR_2），严禁用 L1；且 VAR_1 与 VAR_2 的前3手绝对不能相同！严禁提及大雪崩、大斜、妖刀。',
     '4. 必须严格遵循裁决 verdict，不得推翻引擎结论。',
     '5. 若 RECENT_HISTORY 中有上一轮追问上下文，请自然承接不要重复废话。',
+    '6. 严禁在正文或标题中出现内部程序编号（如 D_B_1、D_W_3、C_B_1），一律使用人类可读称呼（如“上方14子白棋”“左上角内侧9子白棋”）；也不要把“【第1段·直击思路】”这类提示词标题照抄进正文，直接自然流畅地分段表述即可。',
     retryError ? `【重要】上次输出被防幻觉校验器拦截，原因：${retryError}，请务必修正！` : ''
   ].filter(Boolean).join('\n');
 
@@ -404,10 +471,12 @@ async function callLlmSlotRenderer({
     systemPrompt: sysPrompt,
     userPayload: {
       question: proposition.raw,
+      USER_HYPOTHESIS: proposition.user_hypothesis || proposition.raw,
       predicate: proposition.predicate,
       verdict,
       PERSPECTIVE: p,
       TACTICAL_DIFF: tacticalDiff,
+      MULTI_TOOL_FINDINGS: multiToolFindings,
       RECENT_HISTORY: compactHistory,
       FACTS: facts
     }

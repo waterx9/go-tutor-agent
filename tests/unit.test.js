@@ -655,3 +655,191 @@ test('Sparring Training Modes: Middlegame & Endgame Balanced Position Generation
   assert.ok(end.move_no >= 120 && end.move_no <= 160, `Expected 120..160 moves, got ${end.move_no}`);
   assert.equal(end.to_play, 'W', 'Should be White user turn immediately');
 });
+
+test('Spatial Coherence Guard & Causal Coach Refactoring: never claims distant B repairs cut at A', async () => {
+  const { classifyMoveFeature, assessSpatialCoherence } = require('../src/go/features');
+  const { analyzeBoard } = require('../src/go/analyzer');
+
+  // Black has two diagonally linked stones D16 & E15 (internal cut points D15 / E16)
+  const b = GoBoard.fromSetup({
+    B: ['D16', 'E15'],
+    W: ['C15', 'F16']
+  }, [], 'B');
+  const { dragons } = analyzeBoard(b, new Array(361).fill(0));
+
+  // Case 1: Punish hits cut D15, but bestMove is far away at Q4 -> MUST classify as global_tradeoff, NOT local cut repair!
+  const featGlobal = classifyMoveFeature({
+    moveNo: 40,
+    playerColor: 'B',
+    playedCoord: 'C4',
+    objLoss: 6.5,
+    bestMove: 'Q4',
+    topCandidates: [{ move: 'Q4' }],
+    punishLine: ['D15'],
+    boardBefore: b,
+    dragonsBefore: dragons,
+    dragonsAfter: dragons
+  });
+  assert.equal(featGlobal.relation, 'global_tradeoff');
+  assert.ok(featGlobal.plain.includes('并非直接补此处'));
+
+  const cohGlobal = assessSpatialCoherence('Q4', 'C4', featGlobal, ['D15']);
+  assert.equal(cohGlobal.relation, 'global_priority');
+  assert.ok(cohGlobal.rule_zh.includes('严禁声称走 Q4 是为了直接补实战处的断点'));
+
+  // Case 2: bestMove is D15 itself (same local area) -> local_repair & local_correction
+  const featLocal = classifyMoveFeature({
+    moveNo: 40,
+    playerColor: 'B',
+    playedCoord: 'C4',
+    objLoss: 6.5,
+    bestMove: 'D15',
+    topCandidates: [{ move: 'D15' }],
+    punishLine: ['D15'],
+    boardBefore: b,
+    dragonsBefore: dragons,
+    dragonsAfter: dragons
+  });
+  assert.equal(featLocal.type, '漏断');
+  assert.equal(featLocal.relation, 'local_repair');
+
+  const cohLocal = assessSpatialCoherence('D15', 'C4', featLocal, ['D15']);
+  assert.equal(cohLocal.relation, 'local_correction');
+});
+
+test('Natural-Language Spatial Auto-Resolution: resolves named zones & dragons without nagging needs_anchor', async () => {
+  const { initDatabase } = require('../src/db/schema');
+  const { KataGoEngine } = require('../src/engine/katago');
+  const { askQuestionTurn } = require('../src/modules/qa/session');
+
+  const db = initDatabase(':memory:');
+  const engine = new KataGoEngine(db, { forceFallback: true });
+
+  const setup = {
+    initialStones: {
+      B: ['D16', 'D15', 'E16', 'Q16', 'Q4'],
+      W: ['C14', 'E14', 'G3', 'K3', 'M3', 'J4', 'Q10']
+    },
+    toPlay: 'B',
+    userColor: 'B'
+  };
+
+  // 1. "左上黑棋大龙有危险" -> auto-resolves top-left Black dragon without needs_anchor!
+  const q1 = await askQuestionTurn(db, engine, {
+    question: '左上黑棋大龙有危险吗？',
+    anchors: [],
+    customSetup: setup
+  });
+  assert.equal(q1.ok, true);
+  assert.ok(!q1.needs_anchor, 'Named zone + color dragon question should auto-resolve without needs_anchor');
+  assert.equal(q1.proposition.predicate, 'is_alive_or_strong');
+  assert.ok(q1.proposition.anchors.some((a) => a.kind === 'group' && a.auto_resolved));
+
+  // 2. "下方白棋全部成空" -> auto-resolves bottom region for White (target_color: 'W') without needs_anchor!
+  const q2 = await askQuestionTurn(db, engine, {
+    question: '下方白棋全部成空了吗？',
+    anchors: [],
+    customSetup: setup
+  });
+  assert.equal(q2.ok, true);
+  assert.ok(!q2.needs_anchor, 'Named zone territory question should auto-resolve without needs_anchor');
+  assert.equal(q2.proposition.predicate, 'can_make_territory');
+  const regEv = q2.evidence.find((e) => e.kind === 'region_stats');
+  assert.ok(regEv && regEv.data.region_color === 'W', 'Should evaluate bottom region for White');
+
+  // 3. "右边白棋模样太大应该打入还是浅削？" -> routes to moyo_invasion_tradeoff without needs_anchor!
+  const q3 = await askQuestionTurn(db, engine, {
+    question: '右边白棋模样太大应该打入还是浅削？',
+    anchors: [],
+    customSetup: setup
+  });
+  assert.equal(q3.ok, true);
+  assert.ok(!q3.needs_anchor);
+  assert.equal(q3.proposition.predicate, 'moyo_invasion_tradeoff');
+
+  // 4. Pure vague deixis with NO zone ("那块棋活了吗？") -> still asks for clarification
+  const q4 = await askQuestionTurn(db, engine, {
+    question: '那块棋活了吗？',
+    anchors: [],
+    customSetup: setup
+  });
+  assert.equal(q4.ok, true);
+  assert.equal(q4.needs_anchor, true);
+
+  // 5. Exact board from user's uploaded corner/outside split diagram:
+  //    Inside corner Black (4 stones): D18, E18, D17, D16
+  //    Outside Black (5 stones): E15, F16, F15, F14, F13 (+ G17, D12)
+  //    White wall separating them: F18, E17, E16, C15, D15, G16, E14, E13, E12, D11
+  const cornerSplitSetup = {
+    initialStones: {
+      B: ['D18', 'E18', 'D17', 'D16', 'E15', 'F16', 'F15', 'F14', 'F13', 'G17', 'D12'],
+      W: ['F18', 'E17', 'E16', 'C15', 'D15', 'G16', 'E14', 'E13', 'E12', 'D11']
+    },
+    toPlay: 'B',
+    userColor: 'B'
+  };
+
+  // "我认为角部大龙不安定" -> MUST pick the 4-stone INSIDE corner Black dragon, NOT the 5-stone outside dragon!
+  const qInner = await askQuestionTurn(db, engine, {
+    question: '我认为角部大龙不安定',
+    anchors: [],
+    customSetup: cornerSplitSetup
+  });
+  assert.equal(qInner.ok, true);
+  assert.ok(!qInner.needs_anchor, 'Generic "角部大龙不安定" must auto-resolve without needs_anchor');
+  assert.equal(qInner.proposition.predicate, 'is_alive_or_strong');
+  const innerGroupAnchor = qInner.proposition.anchors.find((a) => a.kind === 'group');
+  assert.ok(innerGroupAnchor, 'Should resolve a group anchor');
+  assert.ok(['D18', 'E18', 'D17', 'D16'].includes(innerGroupAnchor.point), `Expected inside-corner stone, got ${innerGroupAnchor.point}`);
+  assert.equal(innerGroupAnchor.position_role, '角部内侧');
+
+  // "角部外围的黑棋大龙安全吗？" -> MUST pick the outside Black dragon (G17 + E15/F16/F15/F14/F13)!
+  const qOuter = await askQuestionTurn(db, engine, {
+    question: '角部外围的黑棋大龙安全吗？',
+    anchors: [],
+    customSetup: cornerSplitSetup
+  });
+  assert.equal(qOuter.ok, true);
+  assert.equal(qOuter.proposition.predicate, 'is_alive_or_strong');
+  const outerGroupAnchor = qOuter.proposition.anchors.find((a) => a.kind === 'group');
+  assert.ok(outerGroupAnchor);
+  assert.ok(
+    ['G17', 'E15', 'F16', 'F15', 'F14', 'F13'].includes(outerGroupAnchor.point),
+    `Expected outside dragon stone, got ${outerGroupAnchor.point}`
+  );
+  assert.equal(outerGroupAnchor.position_role, '角部外围');
+});
+
+test('Multi-Tool Intent Decomposer & Counterfactual Fear Verifier: handles compound worry + tenuki questions', async () => {
+  const { initDatabase } = require('../src/db/schema');
+  const { KataGoEngine } = require('../src/engine/katago');
+  const { askQuestionTurn } = require('../src/modules/qa/session');
+
+  const db = initDatabase(':memory:');
+  const engine = new KataGoEngine(db, { forceFallback: true });
+
+  const cornerSplitSetup = {
+    initialStones: {
+      B: ['D18', 'E18', 'D17', 'D16', 'E15', 'F16', 'F15', 'F14', 'F13', 'G17', 'D12'],
+      W: ['F18', 'E17', 'E16', 'C15', 'D15', 'G16', 'E14', 'E13', 'E12', 'D11']
+    },
+    toPlay: 'B',
+    userColor: 'B'
+  };
+
+  // Compound question combining dragon worry ("怕角部大龙不安定") + tenuki comparison ("不补直接抢大场会怎样")
+  const res = await askQuestionTurn(db, engine, {
+    question: '我怕角部大龙不安定，如果不补直接脱先抢右边大场会怎样？',
+    anchors: [],
+    customSetup: cornerSplitSetup
+  });
+  assert.equal(res.ok, true);
+  assert.ok(!res.needs_anchor);
+  assert.ok(
+    res.proposition.secondary_tools && res.proposition.secondary_tools.some((t) => t.tool === 'verify_tenuki_fear'),
+    'Should automatically schedule verify_tenuki_fear secondary tool'
+  );
+  const fearEv = res.evidence.find((e) => e.kind === 'tenuki_fear_check');
+  assert.ok(fearEv && typeof fearEv.data.tenuki_ownership_pct === 'number', 'Should attach tenuki_fear_check evidence');
+  assert.ok(res.answer.includes('担忧核验'), `Expected rendered answer to include fear verification, got: ${res.answer}`);
+});

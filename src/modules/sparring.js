@@ -1,7 +1,8 @@
 const crypto = require('node:crypto');
 const { SIZE, GoBoard, coordToXY, coordToSgf, oppositeColor, neighbors } = require('../go/board');
 const { analyzeBoard } = require('../go/analyzer');
-const { classifyMoveFeature, decomposeScoreLead } = require('../go/features');
+const { classifyMoveFeature, decomposeScoreLead, assessSpatialCoherence } = require('../go/features');
+const { computeVariationTacticalDiff } = require('../go/tactical_diff');
 const { getPlusProfile } = require('../engine/katago');
 const { callLlmJson } = require('../engine/llm');
 const { validateRenderedOutput } = require('./qa/validator');
@@ -645,6 +646,39 @@ async function playSparringMove(db, engine, {
     (userEvalTag === 'inaccuracy' && userLoss >= 2.5) ||
     spMode === 'every_move';
 
+  const punishPv = (punishInfoAfter.pv || []).slice(0, 6);
+  const spatialCoherence =
+    upperCoord !== bestInfoBefore.move && bestInfoBefore.move !== 'PASS'
+      ? assessSpatialCoherence(bestInfoBefore.move, upperCoord, userFeature, punishPv)
+      : null;
+
+  let tacticalDiff = null;
+  if (
+    (userEvalTag === 'blunder' || (isUserKeyMove && llmEnabled)) &&
+    upperCoord !== 'PASS' &&
+    bestInfoBefore.move !== 'PASS' &&
+    upperCoord !== bestInfoBefore.move
+  ) {
+    try {
+      tacticalDiff = await computeVariationTacticalDiff(engine, {
+        board: boardBeforeUser,
+        komi,
+        perspectiveColor: userColor,
+        userBaseProfile: user.human_profile,
+        var1Moves: extendedBestPv,
+        var2Moves: [upperCoord, ...punishPv.slice(0, 5)],
+        var1Role: `引擎正着 ${bestInfoBefore.move}`,
+        var2Role: `实战落子 ${upperCoord}`,
+        probeCoord: upperCoord,
+        includeEndgame: userMoveNo >= 110,
+        baseOwnership: evalBefore.ownership_grid,
+        baseScoreLead: evalBefore.scoreLead
+      });
+    } catch {
+      tacticalDiff = null;
+    }
+  }
+
   if (llmEnabled && isUserKeyMove && onProgress) {
     onProgress({ stage: 'llm_user_commentary', label: '✨ 检测到关键手，LLM 私教正在撰写深度棋理点评...' });
   }
@@ -653,6 +687,9 @@ async function playSparringMove(db, engine, {
     userEvalTag,
     userFeature,
     userEvData,
+    punishPv,
+    spatialCoherence,
+    tacticalDiff,
     userFoxRank: user.fox_rank || '12k',
     moveStyle: _describeMoveStyle(boardBeforeUser, userColor, upperCoord, userMoveNo),
     useLlm: llmEnabled && isUserKeyMove,
@@ -888,16 +925,28 @@ async function _renderValidatedUserMoveCommentary({
   userEvalTag,
   userFeature,
   userEvData,
+  punishPv = [],
+  spatialCoherence = null,
+  tacticalDiff = null,
   userFoxRank = '12k',
   moveStyle = '',
   useLlm = false,
   llmConfig = null
 }) {
   const byId = new Map([['ev_001', { id: 'ev_001', kind: 'user_move', data: userEvData }]]);
+  if (tacticalDiff) {
+    byId.set('ev_002', { id: 'ev_002', kind: 'tactical_diff', data: tacticalDiff });
+  }
   const allowedCoords = new Set(
-    [userEvData.played, userEvData.best_move, ...(userEvData.best_pv || [])].filter(
-      (c) => c && c !== 'PASS'
-    )
+    [
+      userEvData.played,
+      userEvData.best_move,
+      ...(userEvData.best_pv || []),
+      ...(punishPv || []).slice(0, 4),
+      userFeature && userFeature.anchor_coord,
+      tacticalDiff && tacticalDiff.opp_best_reply,
+      tacticalDiff && tacticalDiff.accessible_human_move
+    ].filter((c) => c && c !== 'PASS')
   );
   const bundle = { byId, allowedCoords };
 
@@ -907,16 +956,25 @@ async function _renderValidatedUserMoveCommentary({
       : [];
   const verdictStr = userEvalTag === 'blunder' ? 'user_wrong' : 'user_right';
 
-  // 1. Try LLM for key moves (with Validator gate + 1 retry)
+  // 1. Try LLM for key moves (Causal 3-Part Structure + Spatial Coherence Guard + Validator retry)
   if (useLlm && llmConfig && llmConfig.apiKey) {
     let lastError = null;
+    const coherenceRule = spatialCoherence
+      ? spatialCoherence.rule_zh
+      : '请保持实战与推荐手之间的因果逻辑严密一致。';
+
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const sysPrompt = [
-          `你是正在旁边观战指导野狐 ${userFoxRank} 棋友的围棋九段私教，请结合该段位水平针对刚落下的这一手关键棋写一段生动、直击要害的点评（50-120字）。`,
+          `你是正在旁边观战指导野狐 ${userFoxRank} 棋友的资深职业围棋私教，请结合该段位水平针对刚落下的这一手关键棋写一段逻辑严密、直击要害的点评（80-160字）。`,
+          '必须遵循「因果三要素」结构：',
+          '① 实战后果：结合 PUNISH_PV 与 TACTICAL_DIFF 讲清实战落子后对手如何应对/惩罚、导致哪块空或厚薄受损；',
+          '② 正着意图：讲清推荐手 best_move 的真实作用（手筋/局部补强/浅削/打入/全局大场/弃子转换），必须与 SPATIAL_COHERENCE 严格一致；',
+          '③ 一句提炼：给出该段位能立刻记住的一句围棋原则。',
+          coherenceRule,
           '只输出严格JSON：{"template":str}。',
           '防幻觉铁律：',
-          '1. 凡涉及目数、气数、百分比的数字，只能用槽位引用：{{ev_001.user_loss}}、{{ev_001.self_lead}}、{{ev_001.beat_peer_mu}}，严禁裸写带单位的数字！',
+          '1. 凡涉及目数、气数、百分比的数字，只能用槽位引用：{{ev_001.user_loss}}、{{ev_001.self_lead}}、{{ev_001.beat_peer_mu}}（或 ev_002 中的精确字段），严禁裸写带单位的数字！',
           `2. 严禁出现 ALLOWED_COORDS 以外的任何棋盘坐标；ALLOWED_COORDS = ${JSON.stringify(Array.from(allowedCoords))}。`,
           '3. 可提及 VAR_1 引导棋友点击查看正着变化，严禁提及大雪崩、大斜、妖刀。',
           lastError ? `【修正】上次输出未通过校验（${lastError}），请严格按规则重写。` : ''
@@ -925,7 +983,7 @@ async function _renderValidatedUserMoveCommentary({
         const llmResp = await callLlmJson({
           llmConfig,
           modelKind: 'render',
-          temperature: 0.3,
+          temperature: 0.25,
           timeoutMs: 28000,
           systemPrompt: sysPrompt,
           userPayload: {
@@ -933,6 +991,9 @@ async function _renderValidatedUserMoveCommentary({
             feature_type: userFeature ? userFeature.type : null,
             feature_plain: userFeature ? userFeature.plain : null,
             move_style: moveStyle,
+            PUNISH_PV: (punishPv || []).slice(0, 4),
+            SPATIAL_COHERENCE: spatialCoherence,
+            TACTICAL_DIFF: tacticalDiff,
             ev_001: userEvData
           }
         });
@@ -941,7 +1002,7 @@ async function _renderValidatedUserMoveCommentary({
           {
             title: '你的落子诊断',
             verdict: verdictStr,
-            used_evidence: ['ev_001'],
+            used_evidence: tacticalDiff ? ['ev_001', 'ev_002'] : ['ev_001'],
             variations: defaultVariations,
             template: llmResp && llmResp.template
           },
@@ -961,7 +1022,12 @@ async function _renderValidatedUserMoveCommentary({
     }
   }
 
-  // 2. Deterministic Slot Template Fallback (guaranteed 100% pass)
+  // 2. Coherent Deterministic Slot Template Fallback (guaranteed 100% pass & spatially coherent)
+  const reasonSuffix = tacticalDiff && tacticalDiff.key_reason_text
+    ? `核心棋理：${tacticalDiff.key_reason_text}。`
+    : '';
+  const isGlobalShift = spatialCoherence && spatialCoherence.relation === 'global_priority';
+
   let template;
   if (userEvalTag === 'brilliant') {
     template = `🌟 超水平好手！你走的 ${userEvData.played} 精准命中了客观最佳急所（比同段位常见下法多便宜了 {{ev_001.beat_peer_mu}} 目），目前本方净目差 {{ev_001.self_lead}} 目。`;
@@ -971,12 +1037,18 @@ async function _renderValidatedUserMoveCommentary({
       ? `✅ 正着！${userEvData.played} 正是当前局面的第一选点，步调扎实，当前本方净目差 {{ev_001.self_lead}} 目。`
       : `✅ 好棋！${userEvData.played} 与引擎首选 ${userEvData.best_move} 价值相当（分差仅 {{ev_001.user_loss}} 目），当前本方净目差 {{ev_001.self_lead}} 目。`;
   } else if (userEvalTag === 'inaccuracy') {
-    template = `⚠️ 稍缓次选：实战 ${userEvData.played} 略微亏损 {{ev_001.user_loss}} 目；此时优先走 ${userEvData.best_move}（可点 VAR_1 查看）效率更高，当前本方净目差 {{ev_001.self_lead}} 目。`;
+    const dirNote = isGlobalShift
+      ? `此时应脱先抢占他处更大的全局急所 ${userEvData.best_move}`
+      : `同局部优先走 ${userEvData.best_move} 效率更高`;
+    template = `⚠️ 稍缓次选：实战 ${userEvData.played} 略微亏损 {{ev_001.user_loss}} 目；${dirNote}（可点 VAR_1 查看）。${reasonSuffix}当前本方净目差 {{ev_001.self_lead}} 目。`;
   } else if (userEvalTag === 'pass') {
     template = `你选择了停一手（PASS），当前本方净目差 {{ev_001.self_lead}} 目。`;
   } else {
     const featTag = userFeature ? `【${userFeature.type}】` : '【失误预警】';
-    template = `❌ ${featTag} 实战 ${userEvData.played} 客观亏损 {{ev_001.user_loss}} 目！此处急所应在 ${userEvData.best_move}（点击 VAR_1 复核正着，或点「悔棋重下」立即订正），当前本方净目差变为 {{ev_001.self_lead}} 目。`;
+    const actionNote = isGlobalShift
+      ? `此处不必拘泥于实战局部，全局更大急所在 ${userEvData.best_move}`
+      : `局部急所应在 ${userEvData.best_move}`;
+    template = `❌ ${featTag} 实战 ${userEvData.played} 客观亏损 {{ev_001.user_loss}} 目！${actionNote}（点击 VAR_1 复核正着，或点「悔棋重下」立即订正）。${reasonSuffix}当前本方净目差变为 {{ev_001.self_lead}} 目。`;
   }
 
   const check = validateRenderedOutput(
@@ -1431,11 +1503,47 @@ async function _runBackgroundCoachAnalysis(db, engine, {
     spMode === 'every_move';
   const isAiKeyMove = opportunityAlert || spMode === 'every_move';
 
+  const punishPv = (punishInfoAfter.pv || []).slice(0, 6);
+  const spatialCoherence =
+    upperCoord !== bestInfoBefore.move && bestInfoBefore.move !== 'PASS'
+      ? assessSpatialCoherence(bestInfoBefore.move, upperCoord, userFeature, punishPv)
+      : null;
+
+  let tacticalDiff = null;
+  if (
+    (userEvalTag === 'blunder' || (isUserKeyMove && llmEnabled)) &&
+    upperCoord !== 'PASS' &&
+    bestInfoBefore.move !== 'PASS' &&
+    upperCoord !== bestInfoBefore.move
+  ) {
+    try {
+      tacticalDiff = await computeVariationTacticalDiff(engine, {
+        board: boardBeforeUser,
+        komi,
+        perspectiveColor: userColor,
+        userBaseProfile: user.human_profile,
+        var1Moves: extendedBestPv,
+        var2Moves: [upperCoord, ...punishPv.slice(0, 5)],
+        var1Role: `引擎正着 ${bestInfoBefore.move}`,
+        var2Role: `实战落子 ${upperCoord}`,
+        probeCoord: upperCoord,
+        includeEndgame: userMoveNo >= 110,
+        baseOwnership: evalBefore.ownership_grid,
+        baseScoreLead: evalBefore.scoreLead
+      });
+    } catch {
+      tacticalDiff = null;
+    }
+  }
+
   const [userCommentaryObj, aiCommentaryObj] = await Promise.all([
     _renderValidatedUserMoveCommentary({
       userEvalTag,
       userFeature,
       userEvData,
+      punishPv,
+      spatialCoherence,
+      tacticalDiff,
       userFoxRank: user.fox_rank || '12k',
       moveStyle: _describeMoveStyle(boardBeforeUser, userColor, upperCoord, userMoveNo),
       useLlm: llmEnabled && isUserKeyMove,
@@ -1546,7 +1654,14 @@ async function saveSparringToReview(db, engine, sessionId) {
     fox_rank: '12k'
   };
   const moves = JSON.parse(session.moves || '[]');
-  if (moves.length < 4) throw new Error('手数过少（不足 4 手），请多下几步再生成整局复盘报告');
+  const sessStats = (() => {
+    try { return JSON.parse(session.stats || '{}'); } catch { return {}; }
+  })();
+  const startMoveNo = typeof sessStats.start_move_no === 'number' ? sessStats.start_move_no : 0;
+  const userPlayedCount = moves.length - startMoveNo;
+  if (userPlayedCount < 2 && moves.length < 4) {
+    throw new Error('手数过少，请多下几步再生成复盘报告');
+  }
 
   const oppName = `KataGo(${session.opponent_profile})`;
   const oppRank = session.opponent_profile === 'objective' ? '9d' : session.opponent_profile.replace('rank_', '');
@@ -1568,7 +1683,8 @@ async function saveSparringToReview(db, engine, sessionId) {
     userId: session.user_id,
     userColorOverride: session.user_color,
     maxPoints: 5,
-    depth: 'fast'
+    depth: 'fast',
+    startMoveNo
   });
 
   db.prepare('UPDATE sparring_sessions SET saved_game_id = ? WHERE id = ?').run(

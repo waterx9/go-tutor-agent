@@ -84,23 +84,40 @@ function classifyMoveFeature({
     }
   }
 
-  // 3. 漏断 (Internal cut points existed on own dragon, opponent's punish / AI best hits near cut)
+  // 3. 漏断 (Internal cut points existed on own dragon — MUST check spatial coherence with bestMove!)
   if (objLoss >= cfg.missed_cut_min_loss) {
-    const refFirst = punishLine[0] || bestMove;
+    const punishFirst = punishLine[0] || null;
     for (const dBefore of dragonsBefore) {
       if (dBefore.color !== playerColor) continue;
-      if (dBefore.cut_points && dBefore.cut_points.length > 0) {
-        if (
-          (refFirst && dBefore.cut_points.includes(refFirst)) ||
-          (refFirst && isCoordNearList(refFirst, dBefore.cut_points, 1))
-        ) {
-          return {
-            type: '漏断',
-            dragon_id: dBefore.dragon_id,
-            bbox: dBefore.bbox,
-            plain: `棋形存在明显断点（${dBefore.cut_points[0]} 附近），未及时补断将被分断严厉惩罚，亏损 ${objLoss.toFixed(1)} 目。`
-          };
-        }
+      if (!dBefore.cut_points || dBefore.cut_points.length === 0) continue;
+
+      const bestNearCut = bestMove && isCoordNearList(bestMove, dBefore.cut_points, 2);
+      const punishNearCut = punishFirst && isCoordNearList(punishFirst, dBefore.cut_points, 1);
+
+      if (bestNearCut) {
+        const nearestCut = findNearestCoord(bestMove, dBefore.cut_points) || dBefore.cut_points[0];
+        return {
+          type: '漏断',
+          relation: 'local_repair',
+          anchor_coord: nearestCut,
+          dragon_id: dBefore.dragon_id,
+          bbox: dBefore.bbox,
+          plain: `棋形在 ${nearestCut} 附近存在明显断点，正着 ${bestMove} 正是局部补断/护形急所，实战漏补亏损 ${objLoss.toFixed(1)} 目。`
+        };
+      }
+
+      if (punishNearCut) {
+        const nearestCut = findNearestCoord(punishFirst, dBefore.cut_points) || dBefore.cut_points[0];
+        // bestMove is far from this cut -> DO NOT claim bestMove repairs this cut!
+        return {
+          type: '大局转换',
+          relation: 'global_tradeoff',
+          anchor_coord: nearestCut,
+          punish_cut_at: nearestCut,
+          dragon_id: dBefore.dragon_id,
+          bbox: dBefore.bbox,
+          plain: `实战后对手可借 ${nearestCut} 附近断点（${punishFirst}）发起反击；但引擎推荐的 ${bestMove || '正着'} 并非直接补此处，而是通过抢占全局更大急所/反击点进行转换，实战亏损 ${objLoss.toFixed(1)} 目。`
+        };
       }
     }
   }
@@ -286,7 +303,79 @@ function bboxAroundCoords(coords) {
   ];
 }
 
+function findNearestCoord(coord, targetList) {
+  const xy = coordToXY(coord);
+  if (!xy || xy.pass || !Array.isArray(targetList) || targetList.length === 0) return null;
+  let best = null;
+  let bestDist = Infinity;
+  for (const t of targetList) {
+    const txy = coordToXY(t);
+    if (!txy || txy.pass) continue;
+    const d = Math.abs(txy.x - xy.x) + Math.abs(txy.y - xy.y);
+    if (d < bestDist) {
+      bestDist = d;
+      best = t;
+    }
+  }
+  return best;
+}
+
+function coordDist(c1, c2) {
+  const a = coordToXY(c1);
+  const b = coordToXY(c2);
+  if (!a || !b || a.pass || b.pass) return 99;
+  return Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+}
+
+/**
+ * Spatial Coherence Guard: determines whether `bestMove` is a local correction at the same battleground
+ * as `playedCoord`/`feature`, OR a global priority / tenuki / counter-attack in a completely different area.
+ * Prevents LLM from contradicting itself (e.g. "you have a cut at A, so play at unrelated B").
+ */
+function assessSpatialCoherence(bestMove, playedCoord, feature = null, punishLine = []) {
+  const bestToPlayed = coordDist(bestMove, playedCoord);
+  const punishFirst = Array.isArray(punishLine) && punishLine[0] ? punishLine[0] : null;
+  const bestToPunish = punishFirst ? coordDist(bestMove, punishFirst) : 99;
+
+  let bestToFeature = 99;
+  if (feature) {
+    if (feature.anchor_coord) {
+      bestToFeature = coordDist(bestMove, feature.anchor_coord);
+    } else if (Array.isArray(feature.bbox) && feature.bbox.length === 4) {
+      const bxy = coordToXY(bestMove);
+      if (bxy && !bxy.pass) {
+        const [x1, y1, x2, y2] = feature.bbox;
+        const dx = bxy.x < x1 ? x1 - bxy.x : bxy.x > x2 ? bxy.x - x2 : 0;
+        const dy = bxy.y < y1 ? y1 - bxy.y : bxy.y > y2 ? bxy.y - y2 : 0;
+        bestToFeature = dx + dy;
+      }
+    }
+  }
+
+  const isExplicitGlobal = feature && feature.relation === 'global_tradeoff';
+  const isLocal = !isExplicitGlobal && (bestToPlayed <= 4 || bestToFeature <= 3 || bestToPunish <= 3);
+
+  if (isLocal) {
+    return {
+      relation: 'local_correction',
+      best_to_played_dist: bestToPlayed,
+      best_to_feature_dist: bestToFeature,
+      best_to_punish_dist: bestToPunish,
+      rule_zh: `正着 ${bestMove} 与实战 ${playedCoord} 位于同一局部（距离 ${bestToPlayed} 路），可直接对比两手在局部棋形、补断、气数或手筋上的优劣。`
+    };
+  }
+
+  return {
+    relation: 'global_priority',
+    best_to_played_dist: bestToPlayed,
+    best_to_feature_dist: bestToFeature,
+    best_to_punish_dist: bestToPunish,
+    rule_zh: `【跨局部因果铁律】正着 ${bestMove} 与实战 ${playedCoord}（距离 ${bestToPlayed} 路）不在同一局部！严禁声称走 ${bestMove} 是为了直接补实战处的断点或救实战处的棋！必须明确指出：此处应脱先/转换，抢占 ${bestMove} 所在方向的更大全局急所或反击点。`
+  };
+}
+
 module.exports = {
   classifyMoveFeature,
-  decomposeScoreLead
+  decomposeScoreLead,
+  assessSpatialCoherence
 };
