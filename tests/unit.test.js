@@ -843,3 +843,80 @@ test('Multi-Tool Intent Decomposer & Counterfactual Fear Verifier: handles compo
   assert.ok(fearEv && typeof fearEv.data.tenuki_ownership_pct === 'number', 'Should attach tenuki_fear_check evidence');
   assert.ok(res.answer.includes('担忧核验'), `Expected rendered answer to include fear verification, got: ${res.answer}`);
 });
+
+test('Review Per-Move Commentary: getGamePositionDetail & generateReviewMoveLlmCommentary return structured move commentary', async () => {
+  const { initDatabase } = require('../src/db/schema');
+  const { KataGoEngine } = require('../src/engine/katago');
+  const { importAndReviewSgf, getGamePositionDetail, generateReviewMoveLlmCommentary } = require('../src/modules/review');
+
+  const db = initDatabase(':memory:');
+  const engine = new KataGoEngine(db, { forceFallback: true });
+
+  const sampleSgf = '(;GM[1]FF[4]SZ[19]KM[7.5]PB[Player]PW[Opp]BR[12k]WR[12k]RE[B+R];B[pd];W[dp];B[pp];W[dd];B[fq];W[cn])';
+  const report = await importAndReviewSgf(db, engine, { rawSgf: sampleSgf });
+
+  const pos0 = await getGamePositionDetail(db, engine, report.game_id, 0);
+  assert.ok(pos0.move_commentary);
+  assert.equal(pos0.move_commentary.eval_tag, 'opening');
+  assert.ok(pos0.move_commentary.commentary.length > 0);
+
+  const pos3 = await getGamePositionDetail(db, engine, report.game_id, 3);
+  assert.ok(pos3.move_commentary);
+  assert.equal(pos3.move_commentary.move_no, 3);
+  assert.equal(pos3.move_commentary.color, 'B');
+  assert.equal(pos3.move_commentary.coord, 'Q4');
+  assert.ok(['good', 'inaccuracy', 'blunder'].includes(pos3.move_commentary.eval_tag));
+  assert.equal(typeof pos3.move_commentary.winrate_delta_pct, 'number');
+  assert.equal(typeof pos3.move_commentary.obj_loss, 'number');
+  assert.ok(Array.isArray(pos3.move_commentary.best_line));
+  assert.ok(pos3.move_commentary.commentary.includes('第 3 手'));
+
+  // Without LLM key, generateReviewMoveLlmCommentary gracefully returns deterministic commentary
+  const fallback = await generateReviewMoveLlmCommentary(db, engine, report.game_id, 3, null);
+  assert.equal(fallback.move_no, 3);
+  assert.equal(fallback.source, 'rule_engine');
+});
+
+test('Joseki Lab Free-Play Opening Study: alternating Black/White moves, winrate delta, commentary & legality', async () => {
+  const { initDatabase } = require('../src/db/schema');
+  const { KataGoEngine } = require('../src/engine/katago');
+  const { analyzeStudyPosition } = require('../src/modules/joseki');
+
+  const db = initDatabase(':memory:');
+  const engine = new KataGoEngine(db, { forceFallback: true });
+
+  // Move 0: empty 19x19 opening board
+  const root = await analyzeStudyPosition(db, engine, { moves: [], komi: 7.5 });
+  assert.equal(root.move_no, 0);
+  assert.equal(root.to_play, 'B');
+  assert.equal(root.move_commentary.eval_tag, 'opening');
+  assert.equal(typeof root.winrate_black, 'number');
+
+  // Alternating Black & White opening moves
+  const after2 = await analyzeStudyPosition(db, engine, {
+    moves: [
+      { c: 'B', m: 'Q16' },
+      { c: 'W', m: 'D4' }
+    ],
+    komi: 7.5
+  });
+  assert.equal(after2.move_no, 2);
+  assert.equal(after2.to_play, 'B');
+  assert.equal(after2.last_color, 'W');
+  assert.equal(after2.last_move, 'D4');
+  assert.equal(typeof after2.played_winrate_delta_pct, 'number');
+  assert.equal(typeof after2.move_commentary.obj_loss, 'number');
+  assert.ok(['good', 'inaccuracy', 'blunder'].includes(after2.move_commentary.eval_tag));
+  assert.ok(after2.move_commentary.commentary.includes('第 2 手'));
+
+  // Rejects illegal duplicate stone
+  await assert.rejects(
+    () => analyzeStudyPosition(db, engine, {
+      moves: [
+        { c: 'B', m: 'Q16' },
+        { c: 'W', m: 'Q16' }
+      ]
+    }),
+    /非法落子/
+  );
+});

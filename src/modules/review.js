@@ -2,8 +2,14 @@ const crypto = require('node:crypto');
 const { GoBoard } = require('../go/board');
 const { parseFoxSgf } = require('../go/sgf');
 const { analyzeBoard } = require('../go/analyzer');
-const { classifyMoveFeature, decomposeScoreLead } = require('../go/features');
+const { classifyMoveFeature, decomposeScoreLead, assessSpatialCoherence } = require('../go/features');
+const { computeVariationTacticalDiff } = require('../go/tactical_diff');
+const { callLlmJson } = require('../engine/llm');
+const { validateRenderedOutput } = require('./qa/validator');
 const { identifyJosekiInGame } = require('./joseki');
+
+// In-memory cache for per-move LLM review commentary: `${gameId}:${moveNo}` -> commentary object
+const _reviewMoveLlmCache = new Map();
 
 /**
  * Module B: Dual-Perspective Fox & Sparring Game Review Pipeline
@@ -447,9 +453,26 @@ async function getGamePositionDetail(db, engine, gameId, moveNo = 0) {
   const { chains, dragons } = analyzeBoard(board, analysis.ownership_grid);
   const bill = decomposeScoreLead(board, analysis.ownership_grid, dragons, game.komi, analysis.scoreLead);
 
-  // Compute objective winrate delta (+/- %) caused by the actual stone played at moveNo
+  // Compute objective winrate delta (+/- %) & instant per-move commentary at moveNo
   let playedWinrateDeltaPct = null;
-  if (moveNo >= 1 && pos.played_coord && pos.played_coord !== 'PASS') {
+  let moveCommentary = {
+    move_no: moveNo,
+    color: null,
+    is_user_move: false,
+    coord: null,
+    eval_tag: 'opening',
+    winrate_delta_pct: null,
+    obj_loss: 0,
+    ai_best: analysis.moveInfos && analysis.moveInfos[0] ? analysis.moveInfos[0].move : null,
+    human_recommend: analysis.moveInfos && analysis.moveInfos[0] ? analysis.moveInfos[0].move : null,
+    best_line: analysis.moveInfos && analysis.moveInfos[0] ? (analysis.moveInfos[0].pv || [analysis.moveInfos[0].move]).slice(0, 10) : [],
+    punish_line: [],
+    feature_type: null,
+    commentary: '当前为起始盘面。点击上方胜率曲线任意位置，即可同步查看该手的胜率波动与教练点评。',
+    source: 'rule_engine'
+  };
+
+  if (moveNo >= 1) {
     const posPrev = db.prepare(
       'SELECT * FROM positions WHERE game_id = ? AND move_no = ?'
     ).get(gameId, moveNo - 1);
@@ -465,9 +488,112 @@ async function getGamePositionDetail(db, engine, gameId, moveNo = 0) {
         positionId: posPrev.id
       });
       const playedColor = posPrev.to_play; // Color that actually played moveNo
+      const playedCoord = pos.played_coord || 'PASS';
       const wrBefore = playedColor === 'B' ? prevAnalysis.winrate : 1 - prevAnalysis.winrate;
       const wrAfter = playedColor === 'B' ? analysis.winrate : 1 - analysis.winrate;
       playedWinrateDeltaPct = Number(((wrAfter - wrBefore) * 100).toFixed(1));
+
+      const rawLoss = playedColor === 'B'
+        ? prevAnalysis.scoreLead - analysis.scoreLead
+        : analysis.scoreLead - prevAnalysis.scoreLead;
+      const objLoss = Number(Math.max(0, rawLoss).toFixed(1));
+
+      const bestInfoBefore = (prevAnalysis.moveInfos && prevAnalysis.moveInfos[0]) || { move: playedCoord, pv: [playedCoord] };
+      const bestMove = bestInfoBefore.move || playedCoord;
+      const punishInfoAfter = (analysis.moveInfos && analysis.moveInfos[0]) || { move: null, pv: [] };
+      const punishLine = (punishInfoAfter.pv || []).slice(0, 6);
+
+      // Check if this move is already in the precomputed blunder report
+      let matchedPoint = null;
+      if (game.review_report) {
+        try {
+          const rep = JSON.parse(game.review_report);
+          if (rep && Array.isArray(rep.points)) {
+            matchedPoint = rep.points.find((p) => p.move === moveNo) || null;
+          }
+        } catch {
+          matchedPoint = null;
+        }
+      }
+
+      const bestLine = (matchedPoint && Array.isArray(matchedPoint.best_line) && matchedPoint.best_line.length > 0)
+        ? matchedPoint.best_line.slice(0, 12)
+        : (bestInfoBefore.pv || [bestMove]).slice(0, 10);
+
+      let evalTag = 'good';
+      if (playedCoord === 'PASS') {
+        evalTag = objLoss >= 2.5 ? 'blunder' : 'good';
+      } else if (playedCoord === bestMove || objLoss <= 1.2) {
+        evalTag = 'good';
+      } else if (objLoss < 3.0) {
+        evalTag = 'inaccuracy';
+      } else {
+        evalTag = 'blunder';
+      }
+
+      const sideZh = playedColor === 'B' ? '黑' : '白';
+      const roleZh = playedColor === game.user_color ? '（你方）' : '（对手）';
+      const wrDeltaStr = playedWinrateDeltaPct >= 0 ? `+${playedWinrateDeltaPct}%` : `${playedWinrateDeltaPct}%`;
+      let featureType = matchedPoint ? matchedPoint.type : null;
+      let commentaryText = '';
+
+      if (matchedPoint && matchedPoint.plain) {
+        commentaryText = `${sideZh}${roleZh}第 ${moveNo} 手 ${playedCoord}（胜率 ${wrDeltaStr}，客观亏 ${objLoss} 目）：${matchedPoint.plain} 建议改走 ${matchedPoint.human_recommend || bestMove}（引擎首推 ${bestMove}）。`;
+      } else if (evalTag === 'good') {
+        if (playedCoord === bestMove) {
+          commentaryText = `${sideZh}${roleZh}第 ${moveNo} 手 ${playedCoord} 与引擎第一选点完全一致（胜率 ${wrDeltaStr}），方向与效率俱佳，稳健扎实。`;
+        } else {
+          commentaryText = `${sideZh}${roleZh}第 ${moveNo} 手 ${playedCoord} 是一步好棋（胜率 ${wrDeltaStr}，距引擎首选 ${bestMove} 仅差 ${objLoss} 目），整体步调合理。`;
+        }
+      } else {
+        const coherence = playedCoord !== bestMove && bestMove !== 'PASS'
+          ? assessSpatialCoherence(bestMove, playedCoord, null, punishLine)
+          : null;
+        let feature = null;
+        if (objLoss >= 2.5 && playedCoord !== 'PASS') {
+          feature = classifyMoveFeature({
+            moveNo,
+            playerColor: playedColor,
+            playedCoord,
+            objLoss,
+            bestMove,
+            topCandidates: prevAnalysis.moveInfos || [],
+            punishLine,
+            boardBefore: prevBoard,
+            dragonsBefore: dragons,
+            dragonsAfter: dragons
+          });
+          featureType = feature ? feature.type : null;
+        }
+        if (coherence && coherence.relation === 'global_priority') {
+          commentaryText = `${sideZh}${roleZh}第 ${moveNo} 手 ${playedCoord} ${evalTag === 'blunder' ? '方向有误' : '略显缓慢'}（胜率 ${wrDeltaStr}，亏 ${objLoss} 目）：此处不必拘泥局部，全局更大的急所在 ${bestMove} 方向${punishLine[0] ? `；实战之后对方可在 ${punishLine[0]} 抢占先机` : ''}。`;
+        } else if (feature && feature.plain) {
+          commentaryText = `${sideZh}${roleZh}第 ${moveNo} 手 ${playedCoord}（胜率 ${wrDeltaStr}，亏 ${objLoss} 目）：${feature.plain} 局部优先考虑 ${bestMove}。`;
+        } else {
+          commentaryText = `${sideZh}${roleZh}第 ${moveNo} 手 ${playedCoord} ${evalTag === 'blunder' ? '出现明显亏损' : '稍有亏损'}（胜率 ${wrDeltaStr}，亏 ${objLoss} 目）：局部效率不如 ${bestMove}${punishLine[0] ? `，实战后对方可借 ${punishLine[0]} 反击或抢先` : ''}。`;
+        }
+      }
+
+      // If LLM commentary was previously cached for this (gameId, moveNo), reuse it immediately!
+      const cacheKey = `${gameId}:${moveNo}`;
+      const cachedLlm = _reviewMoveLlmCache.get(cacheKey);
+
+      moveCommentary = {
+        move_no: moveNo,
+        color: playedColor,
+        is_user_move: playedColor === game.user_color,
+        coord: playedCoord,
+        eval_tag: evalTag,
+        winrate_delta_pct: playedWinrateDeltaPct,
+        obj_loss: objLoss,
+        ai_best: bestMove,
+        human_recommend: matchedPoint ? (matchedPoint.human_recommend || bestMove) : bestMove,
+        best_line: cachedLlm && cachedLlm.best_line ? cachedLlm.best_line : bestLine,
+        punish_line: punishLine,
+        feature_type: featureType,
+        commentary: cachedLlm ? cachedLlm.commentary : commentaryText,
+        source: cachedLlm ? cachedLlm.source : 'rule_engine'
+      };
     }
   }
 
@@ -478,6 +604,7 @@ async function getGamePositionDetail(db, engine, gameId, moveNo = 0) {
     to_play: board.toPlay,
     played_coord: pos.played_coord,
     played_winrate_delta_pct: playedWinrateDeltaPct,
+    move_commentary: moveCommentary,
     komi: game.komi,
     user_color: game.user_color,
     captures: board.captures,
@@ -492,6 +619,145 @@ async function getGamePositionDetail(db, engine, gameId, moveNo = 0) {
     dragons,
     chains_count: chains.length,
     score_bill: bill
+  };
+}
+
+function _stripInternalDragonIds(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/\bD_B_\d+\b/g, '该块黑棋')
+    .replace(/\bD_W_\d+\b/g, '该块白棋');
+}
+
+/**
+ * On-demand / async LLM deep commentary for a specific move in Review tab.
+ * Uses 9-dim tactical diff + spatial coherence guard + hallucination validator,
+ * cached per (gameId, moveNo).
+ */
+async function generateReviewMoveLlmCommentary(db, engine, gameId, moveNo, llmConfig = null) {
+  const cacheKey = `${gameId}:${moveNo}`;
+  if (_reviewMoveLlmCache.has(cacheKey)) {
+    return _reviewMoveLlmCache.get(cacheKey);
+  }
+
+  const detail = await getGamePositionDetail(db, engine, gameId, moveNo);
+  const mc = detail.move_commentary;
+  if (!mc || moveNo < 1 || !llmConfig || !llmConfig.apiKey) {
+    return mc;
+  }
+
+  const game = db.prepare('SELECT * FROM games WHERE id = ?').get(gameId);
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(game.user_id || 'user_default') || {
+    fox_rank: '12k',
+    human_profile: 'rank_16k'
+  };
+  const posPrev = db.prepare(
+    'SELECT * FROM positions WHERE game_id = ? AND move_no = ?'
+  ).get(gameId, moveNo - 1);
+  if (!posPrev) return mc;
+
+  const prevMoves = JSON.parse(posPrev.sgf_moves || '[]');
+  const prevBoard = GoBoard.fromSetup(null, prevMoves, posPrev.to_play);
+
+  let extendedBestLine = (mc.best_line || []).slice(0, 12);
+  if (extendedBestLine.length < 8 && mc.ai_best && mc.ai_best !== 'PASS') {
+    try {
+      extendedBestLine = await engine.extendPv(prevBoard, extendedBestLine, {
+        komi: game.komi,
+        targetLen: 10,
+        stepVisits: 80
+      });
+    } catch {
+      // Keep original PV
+    }
+  }
+
+  const coherence = mc.coord !== mc.ai_best && mc.ai_best && mc.ai_best !== 'PASS'
+    ? assessSpatialCoherence(mc.ai_best, mc.coord, null, mc.punish_line || [])
+    : null;
+
+  let tacticalDiff = null;
+  if (mc.coord !== 'PASS' && mc.ai_best && mc.ai_best !== 'PASS' && mc.coord !== mc.ai_best && mc.obj_loss >= 1.5) {
+    try {
+      tacticalDiff = await computeVariationTacticalDiff(engine, {
+        board: prevBoard,
+        komi: game.komi,
+        perspectiveColor: mc.color,
+        userBaseProfile: user.human_profile,
+        var1Moves: extendedBestLine,
+        var2Moves: [mc.coord, ...(mc.punish_line || []).slice(0, 5)],
+        var1Role: `引擎正着 ${mc.ai_best}`,
+        var2Role: `实战落子 ${mc.coord}`,
+        probeCoord: mc.coord,
+        includeEndgame: moveNo >= 110
+      });
+    } catch {
+      tacticalDiff = null;
+    }
+  }
+
+  const sideZh = mc.color === 'B' ? '黑' : '白';
+  const roleZh = mc.is_user_move ? '使用者执' + sideZh : '对手执' + sideZh;
+  const facts = {
+    move_no: moveNo,
+    mover: roleZh,
+    played_coord: mc.coord,
+    eval_tag: mc.eval_tag,
+    winrate_delta_pct: mc.winrate_delta_pct,
+    obj_loss: mc.obj_loss,
+    ai_best: mc.ai_best,
+    best_line: extendedBestLine.slice(0, 8),
+    punish_line: (mc.punish_line || []).slice(0, 6),
+    feature_type: mc.feature_type,
+    spatial_coherence_rule: coherence ? coherence.rule_zh : '与引擎首选一致或极近',
+    tactical_diff_summary: tacticalDiff ? tacticalDiff.prompt_summary_zh : null,
+    user_rank: user.fox_rank || '12k'
+  };
+
+  const systemPrompt = [
+    '你是一位资深围棋复盘教练。请严格根据引擎提供的结构化事实，对当前这一手棋给出简洁、切中要害的中文点评。',
+    '铁律：',
+    '1. 严禁编造事实中未出现的坐标或目数/胜率数字；严禁输出任何内部编号（如 D_B_1、D_W_3），一律用人类自然语言（如“左上黑棋”“下方白大龙”）。',
+    '2. 必须遵守 spatial_coherence_rule：若引擎正着与实战不在同一局部，严禁说走正着是为了补实战断点，必须说明是脱先抢占全局更大急所。',
+    '3. 控制在 2～4 句话（约 80～160 字），直接讲清【得失结论 + 棋理原因 + 正着方向/后续要点】。',
+    '返回 JSON 格式：{"commentary": "..."}'
+  ].join('\n');
+
+  try {
+    const parsed = await callLlmJson(llmConfig, {
+      systemPrompt,
+      userPrompt: JSON.stringify(facts, null, 2),
+      temperature: 0.25,
+      maxTokens: 320
+    });
+    const rawText = parsed && typeof parsed.commentary === 'string' ? parsed.commentary.trim() : '';
+    if (rawText) {
+      const cleaned = _stripInternalDragonIds(rawText);
+      const allowedCoords = new Set(
+        [mc.coord, mc.ai_best, ...extendedBestLine, ...(mc.punish_line || [])].filter(Boolean)
+      );
+      const check = validateRenderedOutput(cleaned, {
+        allowedCoords: Array.from(allowedCoords),
+        requireEvidenceIds: false
+      });
+      if (check.ok) {
+        const enriched = {
+          ...mc,
+          best_line: extendedBestLine,
+          commentary: cleaned,
+          source: 'llm_coach'
+        };
+        _reviewMoveLlmCache.set(cacheKey, enriched);
+        return enriched;
+      }
+    }
+  } catch {
+    // Graceful fallback to deterministic rule_engine commentary
+  }
+
+  return {
+    ...mc,
+    best_line: extendedBestLine
   };
 }
 
@@ -527,5 +793,6 @@ function listGames(db, userId = 'user_default', limit = 20) {
 module.exports = {
   importAndReviewSgf,
   getGamePositionDetail,
+  generateReviewMoveLlmCommentary,
   listGames
 };

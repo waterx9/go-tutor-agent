@@ -7,7 +7,7 @@ const { initDatabase, DATA_DIR } = require('./db/schema');
 const { KataGoEngine, FOX_RANKS, mapFoxRankToHumanProfile, getPlusProfile } = require('./engine/katago');
 const { loadLlmConfig, saveLlmConfig, testLlmConnectivity } = require('./engine/llm');
 const { calibrateUserProfile } = require('./engine/calibration');
-const { importAndReviewSgf, getGamePositionDetail, listGames } = require('./modules/review');
+const { importAndReviewSgf, getGamePositionDetail, generateReviewMoveLlmCommentary, listGames } = require('./modules/review');
 const {
   PROFILE_LABELS,
   startSparringSession,
@@ -24,7 +24,8 @@ const {
   listJoseki,
   getJosekiTree,
   verifyJosekiRecall,
-  demonstrateJosekiPunish
+  demonstrateJosekiPunish,
+  analyzeStudyPosition
 } = require('./modules/joseki');
 const { generateWeeklyReport } = require('./modules/report');
 const { askQuestionTurn } = require('./modules/qa/session');
@@ -408,6 +409,21 @@ function createAppServer(options = {}) {
         return sendJson(res, 200, { ok: true, position: detail });
       }
 
+      const gameMoveCommentMatch = /^\/api\/games\/([^/]+)\/move-commentary$/.exec(pathname);
+      if (gameMoveCommentMatch && method === 'POST') {
+        const gameId = decodeURIComponent(gameMoveCommentMatch[1]);
+        const body = await readJsonBody(req);
+        const moveNo = parseInt(body.move_no ?? '0', 10);
+        const commentary = await generateReviewMoveLlmCommentary(
+          db,
+          engine,
+          gameId,
+          moveNo,
+          runtimeLlmConfig.apiKey ? runtimeLlmConfig : null
+        );
+        return sendJson(res, 200, { ok: true, move_commentary: commentary });
+      }
+
       // ==================== SOCRATIC Q&A (REST + SSE, supports both Review & Live Sparring) ====================
       if (pathname === '/api/qa/ask' && method === 'POST') {
         const body = await readJsonBody(req);
@@ -490,7 +506,18 @@ function createAppServer(options = {}) {
         return;
       }
 
-      // ==================== JOSEKI LAB ====================
+      // ==================== JOSEKI LAB & FREE OPENING STUDY ====================
+      if (pathname === '/api/joseki/study-analyze' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = await analyzeStudyPosition(db, engine, {
+          moves: Array.isArray(body.moves) ? body.moves : [],
+          komi: body.komi ?? 7.5,
+          useLlm: body.use_llm === true,
+          llmConfig: runtimeLlmConfig.apiKey ? runtimeLlmConfig : null
+        });
+        return sendJson(res, 200, { ok: true, study: result });
+      }
+
       if (pathname === '/api/joseki' && method === 'GET') {
         const query = parsedUrl.searchParams.get('query') || '';
         const level = parsedUrl.searchParams.get('level') || '';

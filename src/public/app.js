@@ -23,12 +23,21 @@
     qaId: null,
     targetNodeId: null,
     anchors: [],
+    llmConfigured: false,
+    reviewCommentReqId: 0,
 
-    // Joseki Lab
-    josekiMode: 'explore',
-    activeJosekiTree: null,
-    activeJosekiNode: null,
-    recallSequence: [],
+    // Joseki Lab & Free Opening Study
+    josekiStudy: {
+      moves: [],        // [{ c: 'B'|'W', m: 'Q16' }, ...]
+      snapshots: [],    // [studyPayloadAt0, studyPayloadAt1, ...]
+      viewIndex: 0,
+      busy: false,
+      reqId: 0,
+      catalogLoaded: false,
+      interactionMode: 'sparring',
+      anchors: [],
+      qaId: null
+    },
 
     // Unified Variation Stepper (← / → step-by-step replay)
     varPlayer: {
@@ -77,7 +86,7 @@
       const st = await api('/api/status');
       const engBadge = document.getElementById('engineBadge');
       if (st.engine.mode === 'katago_gpu' || st.engine.mode === 'katago_tensorrt') {
-        engBadge.textContent = '🟢 KataGo v1.18 GPU 双模型 (b18 + humanSL)';
+        engBadge.textContent = '🟢 KataGo GPU 双模型 (b18 + humanSL)';
         engBadge.style.color = '#86efac';
       } else {
         engBadge.textContent = '🟡 内置战术评估引擎 (未检测到 katago.exe)';
@@ -120,6 +129,7 @@
       }
 
       const llmBadge = document.getElementById('llmBadge');
+      state.llmConfigured = Boolean(st.llm && st.llm.configured);
       if (st.llm.configured) {
         const modeText =
           st.llm.sparring_llm_mode === 'every_move'
@@ -171,10 +181,12 @@
 
     const sparCtrl = document.getElementById('sparringBoardControls');
     const revCtrl = document.getElementById('reviewBoardControls');
+    const josCtrl = document.getElementById('josekiBoardControls');
 
     if (tab === 'sparring') {
       sparCtrl.classList.remove('hidden');
       revCtrl.classList.add('hidden');
+      if (josCtrl) josCtrl.classList.add('hidden');
       if (state.sparringSession) {
         renderSparringSession(state.sparringSession);
       } else {
@@ -191,15 +203,18 @@
     } else if (tab === 'review') {
       sparCtrl.classList.add('hidden');
       revCtrl.classList.remove('hidden');
+      if (josCtrl) josCtrl.classList.add('hidden');
       boardCanvas.setState({ activeBbox: null, interactionMode: 'navigate', overlaySequence: [] });
       if (state.currentGame) jumpToMove(state.currentMoveNo);
     } else if (tab === 'joseki') {
       sparCtrl.classList.add('hidden');
       revCtrl.classList.add('hidden');
-      loadJosekiCatalog();
+      if (josCtrl) josCtrl.classList.remove('hidden');
+      enterJosekiStudyTab();
     } else if (tab === 'report') {
       sparCtrl.classList.add('hidden');
       revCtrl.classList.add('hidden');
+      if (josCtrl) josCtrl.classList.add('hidden');
       loadWeeklyReport();
     }
   }
@@ -216,6 +231,10 @@
       state.anchors = state.anchors.filter((a) => a.kind !== 'region');
       state.anchors.push({ kind: 'region', points, label });
       renderAnchorsBar();
+    } else if (state.activeTab === 'joseki') {
+      state.josekiStudy.anchors = state.josekiStudy.anchors.filter((a) => a.kind !== 'region');
+      state.josekiStudy.anchors.push({ kind: 'region', points, label });
+      renderJosekiAnchors();
     }
   }
 
@@ -225,8 +244,8 @@
       return;
     }
 
-    if (state.activeTab === 'joseki' && state.josekiMode === 'recall') {
-      handleJosekiRecallClick(coord);
+    if (state.activeTab === 'joseki') {
+      handleJosekiStudyClick(coord);
       return;
     }
 
@@ -1088,7 +1107,17 @@
         }
       }
 
-      // Priority 2: Normal main-game navigation in Review tab
+      // Priority 2: Normal main-game navigation in Review or Joseki Study tab
+      if (state.activeTab === 'joseki') {
+        const js = state.josekiStudy;
+        if (js.snapshots.length > 0) {
+          if (e.key === 'ArrowLeft') jumpJosekiStudyMove(js.viewIndex - 1);
+          if (e.key === 'ArrowRight') jumpJosekiStudyMove(js.viewIndex + 1);
+          if (e.key === 'Home') jumpJosekiStudyMove(0);
+          if (e.key === 'End') jumpJosekiStudyMove(js.snapshots.length - 1);
+        }
+        return;
+      }
       if (state.activeTab !== 'review' || !state.currentGame) return;
       const minMove = state.currentGame.start_move_no || 0;
       if (e.key === 'ArrowLeft') jumpToMove(state.currentMoveNo - 1);
@@ -1132,7 +1161,7 @@
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
       const minMove = state.currentGame.start_move_no || 0;
       const span = Math.max(0, state.currentGame.total_moves - minMove);
-      jumpToMove(minMove + Math.round(ratio * span));
+      jumpToMove(minMove + Math.round(ratio * span), { fromCurve: true });
     });
   }
 
@@ -1227,7 +1256,7 @@
     await jumpToMove(firstBlunderMove);
   }
 
-  async function jumpToMove(moveNo) {
+  async function jumpToMove(moveNo, opts = {}) {
     if (!state.currentGame) return;
     exitVariationPreview({ restoreBoard: false });
     const minMove = state.currentGame.start_move_no || 0;
@@ -1237,11 +1266,13 @@
       state.targetNodeId = null;
     }
     state.currentMoveNo = clamped;
+    const reqId = ++state.reviewCommentReqId;
     document.getElementById('moveSlider').value = String(clamped);
     document.getElementById('moveCounterLabel').textContent = `${clamped} / ${state.currentGame.total_moves}`;
     document.getElementById('btnClearOverlay').classList.add('hidden');
 
     const data = await api(`/api/games/${encodeURIComponent(state.currentGame.game_id)}/position?move=${clamped}`);
+    if (reqId !== state.reviewCommentReqId) return; // User already jumped to another move
     const pos = data.position;
     state.currentPosition = pos;
 
@@ -1268,8 +1299,131 @@
       overlaySequence: []
     });
 
+    const willAutoLlm = Boolean(
+      opts.fromCurve &&
+      clamped >= 1 &&
+      state.llmConfigured &&
+      pos.move_commentary &&
+      pos.move_commentary.source !== 'llm_coach'
+    );
+    renderReviewMoveCommentary(pos.move_commentary, { llmLoading: willAutoLlm });
     renderScoreBill(pos.score_bill);
     drawScoreCurve();
+
+    // Highlight matching blunder item in the list if present
+    document.querySelectorAll('#blundersList .blunder-item').forEach((el) => {
+      const jumpBtn = el.querySelector('[data-jump]');
+      const m = jumpBtn ? parseInt(jumpBtn.dataset.jump, 10) : -1;
+      el.classList.toggle('active-move', m === clamped);
+    });
+
+    if (willAutoLlm) {
+      fetchReviewMoveLlmCommentary(state.currentGame.game_id, clamped, reqId);
+    }
+  }
+
+  function renderReviewMoveCommentary(mc, { llmLoading = false } = {}) {
+    const card = document.getElementById('reviewMoveCommentCard');
+    if (!card) return;
+    if (!mc) {
+      card.classList.add('hidden');
+      return;
+    }
+    card.classList.remove('hidden', 'tag-good', 'tag-inaccuracy', 'tag-blunder', 'tag-opening');
+    const tag = mc.eval_tag || 'opening';
+    card.classList.add(`tag-${tag}`);
+
+    const titleEl = document.getElementById('reviewMoveCommentTitle');
+    const badgeEl = document.getElementById('reviewMoveEvalBadge');
+    const metricsEl = document.getElementById('reviewMoveMetrics');
+    const bodyEl = document.getElementById('reviewMoveCommentBody');
+    const actionsEl = document.getElementById('reviewMoveCommentActions');
+
+    if (mc.move_no === 0 || tag === 'opening') {
+      titleEl.textContent = '📍 起始盘面点评';
+      badgeEl.textContent = '开局';
+      badgeEl.className = 'move-eval-badge';
+      metricsEl.textContent = '';
+    } else {
+      const sideZh = mc.color === 'B' ? '黑' : '白';
+      const roleZh = mc.is_user_move ? '你方' : '对手';
+      titleEl.textContent = `第 ${mc.move_no} 手 · ${sideZh} ${mc.coord || 'PASS'}（${roleZh}）`;
+      const tagMap = {
+        good: { label: '✅ 好手/正着', cls: 'tag-good' },
+        inaccuracy: { label: '⚠️ 稍缓', cls: 'tag-inaccuracy' },
+        blunder: { label: '❌ 问题手', cls: 'tag-blunder' }
+      };
+      const meta = tagMap[tag] || { label: '点评', cls: '' };
+      badgeEl.textContent = meta.label;
+      badgeEl.className = `move-eval-badge ${meta.cls}`;
+
+      const parts = [];
+      if (typeof mc.winrate_delta_pct === 'number') {
+        const sign = mc.winrate_delta_pct >= 0 ? '+' : '';
+        parts.push(`胜率 ${sign}${mc.winrate_delta_pct}%`);
+      }
+      if (typeof mc.obj_loss === 'number' && mc.obj_loss > 0) {
+        parts.push(`客观亏 ${mc.obj_loss} 目`);
+      }
+      parts.push(mc.source === 'llm_coach' ? '✨ LLM精讲' : '⚡ 引擎快评');
+      metricsEl.textContent = parts.join(' ｜ ');
+    }
+
+    bodyEl.textContent = mc.commentary || '';
+
+    const btns = [];
+    if (mc.move_no >= 1 && Array.isArray(mc.best_line) && mc.best_line.length > 0 && mc.coord !== mc.ai_best) {
+      btns.push(
+        `<button class="btn-xs" id="btnReviewShowBestLine">▶ 演示正解变化 (${escapeHtml(mc.ai_best || mc.best_line[0])} 起)</button>`
+      );
+    }
+    if (mc.move_no >= 1 && state.llmConfigured) {
+      if (llmLoading) {
+        btns.push(`<span class="muted-sm">⏳ 正在生成 LLM 深度点评...</span>`);
+      } else if (mc.source !== 'llm_coach') {
+        btns.push(`<button class="btn-xs" id="btnReviewAskLlm">✨ LLM 深度点评此手</button>`);
+      }
+    }
+    actionsEl.innerHTML = btns.join('');
+
+    const btnShow = document.getElementById('btnReviewShowBestLine');
+    if (btnShow) {
+      btnShow.addEventListener('click', async () => {
+        const targetBase = Math.max(0, mc.move_no - 1);
+        await jumpToMove(targetBase);
+        previewSequenceOnBoard(mc.best_line, state.currentPosition ? state.currentPosition.to_play : mc.color || 'B');
+      });
+    }
+
+    const btnLlm = document.getElementById('btnReviewAskLlm');
+    if (btnLlm && state.currentGame) {
+      btnLlm.addEventListener('click', () => {
+        const reqId = state.reviewCommentReqId;
+        renderReviewMoveCommentary(mc, { llmLoading: true });
+        fetchReviewMoveLlmCommentary(state.currentGame.game_id, mc.move_no, reqId);
+      });
+    }
+  }
+
+  async function fetchReviewMoveLlmCommentary(gameId, moveNo, reqId) {
+    try {
+      const res = await api(`/api/games/${encodeURIComponent(gameId)}/move-commentary`, {
+        method: 'POST',
+        body: JSON.stringify({ move_no: moveNo })
+      });
+      if (reqId !== state.reviewCommentReqId) return; // Stale response; user moved on
+      if (res && res.move_commentary) {
+        if (state.currentPosition && state.currentPosition.move_no === moveNo) {
+          state.currentPosition.move_commentary = res.move_commentary;
+        }
+        renderReviewMoveCommentary(res.move_commentary, { llmLoading: false });
+      }
+    } catch {
+      if (reqId !== state.reviewCommentReqId) return;
+      if (state.currentPosition && state.currentPosition.move_commentary) {
+        renderReviewMoveCommentary(state.currentPosition.move_commentary, { llmLoading: false });
+      }
+    }
   }
 
   function renderScoreBill(bill) {
@@ -1393,6 +1547,9 @@
 
     if (state.varPlayer.tab === 'sparring') {
       document.getElementById('btnSparringExitVar').classList.remove('hidden');
+    } else if (state.varPlayer.tab === 'joseki') {
+      const btn = document.getElementById('btnJosekiExitVar');
+      if (btn) btn.classList.remove('hidden');
     } else {
       document.getElementById('btnClearOverlay').classList.remove('hidden');
     }
@@ -1431,6 +1588,8 @@
     if (spBtn) spBtn.classList.add('hidden');
     const revBtn = document.getElementById('btnClearOverlay');
     if (revBtn) revBtn.classList.add('hidden');
+    const josBtn = document.getElementById('btnJosekiExitVar');
+    if (josBtn) josBtn.classList.add('hidden');
 
     if (restoreBoard) {
       if (prevTab === 'sparring' && state.sparringSession) {
@@ -1446,6 +1605,18 @@
           lastMoveWinrateDelta: state.currentPosition.played_winrate_delta_pct ?? null,
           overlaySequence: []
         });
+      } else if (prevTab === 'joseki') {
+        const snap = state.josekiStudy.snapshots[state.josekiStudy.viewIndex];
+        if (snap) {
+          boardCanvas.setState({
+            stones: snap.stones,
+            lastMove: snap.last_move,
+            lastMoveWinrateDelta: snap.played_winrate_delta_pct ?? null,
+            overlaySequence: []
+          });
+        } else {
+          boardCanvas.setState({ overlaySequence: [] });
+        }
       } else {
         boardCanvas.setState({ overlaySequence: [] });
       }
@@ -1560,8 +1731,10 @@
     }
   }
 
-  function renderFinalQaResult(container, payload, isSparringInline = false) {
-    if (!isSparringInline && payload.qa_id) state.qaId = payload.qa_id;
+  function renderFinalQaResult(container, payload, qaContext = false) {
+    const isSparringInline = qaContext === true || qaContext === 'sparring';
+    const isJosekiStudy = qaContext === 'joseki';
+    if (!isSparringInline && !isJosekiStudy && payload.qa_id) state.qaId = payload.qa_id;
 
     if (payload.needs_anchor) {
       container.className = 'qa-msg anchor-warn';
@@ -1569,7 +1742,7 @@
       return;
     }
 
-    if (!isSparringInline && payload.branch_state) {
+    if (!isSparringInline && !isJosekiStudy && payload.branch_state) {
       document.getElementById('qaBranchBadge').textContent = `节点: ${payload.branch_state.current_node}`;
     }
 
@@ -1625,6 +1798,15 @@
             baseMoveNo: baseBoard && typeof baseBoard.move_no === 'number' ? baseBoard.move_no : null,
             tab: 'sparring'
           });
+        } else if (isJosekiStudy) {
+          const curSnap = state.josekiStudy.snapshots[state.josekiStudy.viewIndex];
+          const startC = (baseBoard && baseBoard.to_play) || (curSnap ? curSnap.to_play : 'B');
+          startVariationPreview(moves, startC, {
+            label: varId,
+            baseStones: baseBoard ? baseBoard.stones : (curSnap ? curSnap.stones : undefined),
+            baseLastMove: baseBoard ? baseBoard.last_move : (curSnap ? curSnap.last_move : undefined),
+            tab: 'joseki'
+          });
         } else {
           // Always render onto the exact base_board that KataGo analyzed (e.g. move N-1, hiding the current played stone!)
           // Do NOT overwrite state.targetNodeId on preview click so follow-up questions stay anchored at the base board!
@@ -1641,196 +1823,720 @@
     });
   }
 
-  // ==================== MODULE 3: JOSEKI LAB ====================
+  // ==================== MODULE 3: JOSEKI LAB & FREE OPENING STUDY ====================
+  const OPENING_PRESETS = {
+    empty: [],
+    star_komoku: [
+      { c: 'B', m: 'Q16' },
+      { c: 'W', m: 'D4' },
+      { c: 'B', m: 'Q3' },
+      { c: 'W', m: 'D16' }
+    ],
+    nirensei: [
+      { c: 'B', m: 'Q16' },
+      { c: 'W', m: 'D4' },
+      { c: 'B', m: 'Q4' },
+      { c: 'W', m: 'D16' }
+    ],
+    chinese: [
+      { c: 'B', m: 'Q16' },
+      { c: 'W', m: 'D4' },
+      { c: 'B', m: 'Q3' },
+      { c: 'W', m: 'D16' },
+      { c: 'B', m: 'R10' }
+    ]
+  };
+
   function bindJosekiControls() {
-    document.getElementById('josekiLevelFilter').addEventListener('change', loadJosekiCatalog);
-    document.getElementById('btnJosekiExploreMode').addEventListener('click', () => {
-      state.josekiMode = 'explore';
-      document.getElementById('btnJosekiExploreMode').classList.add('active');
-      document.getElementById('btnJosekiRecallMode').classList.remove('active');
-      if (state.activeJosekiTree) selectJoseki(state.activeJosekiTree.joseki_id);
+    const levelSel = document.getElementById('josekiLevelFilter');
+    if (levelSel) levelSel.addEventListener('change', loadJosekiCatalog);
+
+    const chkCand = document.getElementById('chkJosekiCandidates');
+    if (chkCand) {
+      chkCand.addEventListener('change', (e) =>
+        boardCanvas.setState({ showCandidates: e.target.checked })
+      );
+    }
+    const chkOwn = document.getElementById('chkJosekiOwnership');
+    if (chkOwn) {
+      chkOwn.addEventListener('change', (e) =>
+        boardCanvas.setState({ showOwnership: e.target.checked })
+      );
+    }
+    const chkDrag = document.getElementById('chkJosekiDragons');
+    if (chkDrag) {
+      chkDrag.addEventListener('change', (e) =>
+        boardCanvas.setState({ showDragons: e.target.checked })
+      );
+    }
+
+    const btnUndo = document.getElementById('btnJosekiUndo');
+    if (btnUndo) {
+      btnUndo.addEventListener('click', () => {
+        const js = state.josekiStudy;
+        if (js.busy || js.viewIndex <= 0) return;
+        js.moves = js.moves.slice(0, js.viewIndex - 1);
+        js.snapshots = js.snapshots.slice(0, js.viewIndex);
+        js.viewIndex = js.snapshots.length - 1;
+        renderJosekiStudySnapshot(js.snapshots[js.viewIndex]);
+      });
+    }
+
+    const btnPass = document.getElementById('btnJosekiPass');
+    if (btnPass) {
+      btnPass.addEventListener('click', () => handleJosekiStudyClick('PASS'));
+    }
+
+    const btnReset = document.getElementById('btnJosekiReset');
+    if (btnReset) {
+      btnReset.addEventListener('click', () => loadJosekiPresetSequence([]));
+    }
+
+    const btnExitVar = document.getElementById('btnJosekiExitVar');
+    if (btnExitVar) {
+      btnExitVar.addEventListener('click', () => exitVariationPreview({ restoreBoard: true }));
+    }
+
+    document.querySelectorAll('.joseki-preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const seq = OPENING_PRESETS[btn.dataset.preset] || [];
+        loadJosekiPresetSequence(seq);
+      });
     });
-    document.getElementById('btnJosekiRecallMode').addEventListener('click', () => {
-      state.josekiMode = 'recall';
-      document.getElementById('btnJosekiRecallMode').classList.add('active');
-      document.getElementById('btnJosekiExploreMode').classList.remove('active');
-      if (state.activeJosekiTree) startJosekiRecallQuiz();
+
+    const curveCanvas = document.getElementById('josekiCurveCanvas');
+    if (curveCanvas) {
+      curveCanvas.addEventListener('click', (e) => {
+        const js = state.josekiStudy;
+        if (js.snapshots.length < 2) return;
+        const rect = curveCanvas.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const idx = Math.round(ratio * (js.snapshots.length - 1));
+        jumpJosekiStudyMove(idx);
+      });
+    }
+
+    const chkAutoLlm = document.getElementById('chkJosekiAutoLlm');
+    if (chkAutoLlm) {
+      const savedPref = localStorage.getItem('joseki_auto_llm');
+      if (savedPref !== null) chkAutoLlm.checked = savedPref !== 'false';
+      chkAutoLlm.addEventListener('change', (e) => {
+        localStorage.setItem('joseki_auto_llm', String(e.target.checked));
+      });
+    }
+
+    document.querySelectorAll('.joseki-mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.joseki-mode-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.josekiStudy.interactionMode = btn.dataset.jmode;
+        boardCanvas.setState({ interactionMode: btn.dataset.jmode });
+      });
     });
+
+    const btnClearAnchors = document.getElementById('btnJosekiClearAnchors');
+    if (btnClearAnchors) {
+      btnClearAnchors.addEventListener('click', () => {
+        state.josekiStudy.anchors = [];
+        boardCanvas.setState({ selectedRegion: [], selectedDragon: null, trialMove: null, trialSequence: [] });
+        renderJosekiAnchors();
+      });
+    }
+
+    document.querySelectorAll('.joseki-quick-q').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const input = document.getElementById('josekiQaInput');
+        if (input) input.value = btn.dataset.q;
+        submitJosekiQa(btn.dataset.q);
+      });
+    });
+
+    const qaForm = document.getElementById('josekiQaForm');
+    if (qaForm) {
+      qaForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const input = document.getElementById('josekiQaInput');
+        const q = input ? input.value.trim() : '';
+        if (!q) return;
+        input.value = '';
+        submitJosekiQa(q);
+      });
+    }
+  }
+
+  async function enterJosekiStudyTab() {
+    const js = state.josekiStudy;
+    if (!js.catalogLoaded) {
+      js.catalogLoaded = true;
+      loadJosekiCatalog().catch(() => {});
+    }
+    if (js.snapshots.length === 0) {
+      await loadJosekiPresetSequence([]);
+    } else {
+      renderJosekiStudySnapshot(js.snapshots[js.viewIndex]);
+    }
+  }
+
+  async function loadJosekiPresetSequence(seqMoves = []) {
+    const js = state.josekiStudy;
+    if (js.busy) return;
+    exitVariationPreview({ restoreBoard: false });
+    js.busy = true;
+    const reqId = ++js.reqId;
+    js.moves = [];
+    js.snapshots = [];
+    js.viewIndex = 0;
+
+    const badge = document.getElementById('josekiTurnBadge');
+    if (badge) badge.textContent = '⏳ 正在初始化开局棋盘...';
+
+    try {
+      const rootRes = await api('/api/joseki/study-analyze', {
+        method: 'POST',
+        body: JSON.stringify({ moves: [], komi: 7.5 })
+      });
+      if (reqId !== js.reqId) return;
+      js.snapshots.push(rootRes.study);
+
+      const running = [];
+      for (const mv of seqMoves) {
+        running.push({ c: mv.c, m: mv.m });
+        const stepRes = await api('/api/joseki/study-analyze', {
+          method: 'POST',
+          body: JSON.stringify({ moves: running, komi: 7.5 })
+        });
+        if (reqId !== js.reqId) return;
+        js.moves = [...running];
+        js.snapshots.push(stepRes.study);
+      }
+
+      js.viewIndex = js.snapshots.length - 1;
+      renderJosekiStudySnapshot(js.snapshots[js.viewIndex]);
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      js.busy = false;
+    }
+  }
+
+  async function handleJosekiStudyClick(coord) {
+    const js = state.josekiStudy;
+    const currentSnap = js.snapshots[js.viewIndex];
+    const mode = js.interactionMode || 'sparring';
+
+    // Handle spatial anchor modes (group / trial / region) without placing a real move
+    if (coord !== 'PASS' && mode !== 'sparring') {
+      if (mode === 'group' && currentSnap) {
+        const dragon = (currentSnap.dragons || []).find((d) => d.stones.includes(coord));
+        if (dragon) {
+          js.anchors = js.anchors.filter((a) => a.kind !== 'group');
+          js.anchors.push({
+            kind: 'group',
+            point: coord,
+            label: `${dragon.color === 'B' ? '黑' : '白'}棋 (${dragon.stones_count}子)`
+          });
+          boardCanvas.setState({ selectedDragon: dragon });
+          renderJosekiAnchors();
+        }
+      } else if (mode === 'trial' && currentSnap) {
+        const occupied =
+          (currentSnap.stones.B || []).includes(coord) ||
+          (currentSnap.stones.W || []).includes(coord);
+        if (!occupied) {
+          const existing = js.anchors.find((a) => a.kind === 'trial_sequence');
+          let moves = existing ? [...existing.moves] : [];
+          if (moves.includes(coord)) {
+            moves = moves.filter((m) => m !== coord);
+          } else if (moves.length >= 3) {
+            moves = [...moves.slice(1), coord];
+          } else {
+            moves.push(coord);
+          }
+          js.anchors = js.anchors.filter((a) => a.kind !== 'trial_sequence' && a.kind !== 'trial_move');
+          if (moves.length > 0) {
+            js.anchors.push({
+              kind: 'trial_sequence',
+              moves,
+              label: `试下序列 ${moves.join('→')}`
+            });
+          }
+          boardCanvas.setState({ trialMove: moves[0] || null, trialSequence: moves });
+          renderJosekiAnchors();
+        }
+      }
+      return;
+    }
+
+    if (js.busy) return;
+    exitVariationPreview({ restoreBoard: false });
+
+    // Clear Q&A session & anchors when branching/playing a new move
+    js.qaId = null;
+    js.anchors = [];
+    boardCanvas.setState({ selectedRegion: [], selectedDragon: null, trialMove: null, trialSequence: [] });
+    renderJosekiAnchors();
+
+    // If user is inspecting an earlier move and plays a stone, branch from that ply
+    const baseMoves = js.moves.slice(0, js.viewIndex);
+    const nextColor = currentSnap ? currentSnap.to_play : (baseMoves.length % 2 === 0 ? 'B' : 'W');
+
+    if (coord !== 'PASS' && currentSnap && currentSnap.stones) {
+      const occupied =
+        (currentSnap.stones.B || []).includes(coord) ||
+        (currentSnap.stones.W || []).includes(coord);
+      if (occupied) return;
+    }
+
+    const nextMoves = [...baseMoves, { c: nextColor, m: coord }];
+    js.busy = true;
+    const reqId = ++js.reqId;
+
+    const badge = document.getElementById('josekiTurnBadge');
+    if (badge) {
+      badge.textContent = `⏳ KataGo 正在评估 ${nextColor === 'B' ? '黑' : '白'} ${coord}...`;
+    }
+
+    try {
+      const res = await api('/api/joseki/study-analyze', {
+        method: 'POST',
+        body: JSON.stringify({ moves: nextMoves, komi: 7.5 })
+      });
+      if (reqId !== js.reqId) return;
+
+      const snap = res.study;
+      js.moves = nextMoves;
+      js.snapshots = [...js.snapshots.slice(0, js.viewIndex + 1), snap];
+      js.viewIndex = js.snapshots.length - 1;
+
+      const autoLlmChk = document.getElementById('chkJosekiAutoLlm');
+      const shouldAutoLlm = Boolean(
+        autoLlmChk &&
+        autoLlmChk.checked &&
+        state.llmConfigured &&
+        snap.move_no >= 1
+      );
+
+      renderJosekiStudySnapshot(snap, { llmLoading: shouldAutoLlm });
+
+      if (shouldAutoLlm) {
+        fetchJosekiStudyLlm(nextMoves, js.viewIndex, reqId);
+      }
+    } catch (err) {
+      if (badge) {
+        badge.textContent = `⚠️ ${err.message}`;
+      }
+    } finally {
+      js.busy = false;
+    }
+  }
+
+  function jumpJosekiStudyMove(index) {
+    const js = state.josekiStudy;
+    if (js.snapshots.length === 0) return;
+    exitVariationPreview({ restoreBoard: false });
+    const clamped = Math.max(0, Math.min(js.snapshots.length - 1, index));
+    if (clamped !== js.viewIndex) {
+      js.qaId = null;
+      js.anchors = [];
+      boardCanvas.setState({ selectedRegion: [], selectedDragon: null, trialMove: null, trialSequence: [] });
+      renderJosekiAnchors();
+    }
+    js.viewIndex = clamped;
+    renderJosekiStudySnapshot(js.snapshots[clamped]);
+  }
+
+  function renderJosekiStudySnapshot(snap, { llmLoading = false } = {}) {
+    if (!snap) return;
+    const js = state.josekiStudy;
+    const chkCand = document.getElementById('chkJosekiCandidates');
+    const chkOwn = document.getElementById('chkJosekiOwnership');
+    const chkDrag = document.getElementById('chkJosekiDragons');
+
+    const wrBlack = Number((snap.winrate_black ?? 50).toFixed(1));
+    const wrWhite = Number((100 - wrBlack).toFixed(1));
+    const lead = Number((snap.score_lead_black ?? 0).toFixed(1));
+    const leadText = lead > 0.2 ? `黑领先 +${lead} 目` : lead < -0.2 ? `白领先 +${Math.abs(lead)} 目` : '均势 0.0 目';
+
+    document.getElementById('boardTitle').textContent =
+      `定式与开局自由研究 · 第 ${snap.move_no} 手 ${snap.last_move ? `(${snap.last_color === 'B' ? '黑' : '白'} ${snap.last_move})` : '(空盘)'}`;
+    document.getElementById('boardMeta').textContent =
+      `提子 黑:${snap.captures.B} 白:${snap.captures.W} ｜ 贴目 ${snap.komi} 目 ｜ ${leadText} ｜ 轮${snap.to_play === 'B' ? '黑' : '白'}落子`;
+
+    const badge = document.getElementById('josekiTurnBadge');
+    if (badge) {
+      badge.textContent = snap.to_play === 'B' ? '⚫ 轮黑落子（自行摆黑白）' : '⚪ 轮白落子（自行摆黑白）';
+    }
+    const wrTag = document.getElementById('josekiWinrateTag');
+    if (wrTag) {
+      wrTag.textContent = `黑胜率 ${wrBlack.toFixed(1)}% ｜ 白胜率 ${wrWhite.toFixed(1)}% ｜ ${leadText}`;
+    }
+    const btnUndo = document.getElementById('btnJosekiUndo');
+    if (btnUndo) btnUndo.disabled = js.viewIndex <= 0;
+
+    boardCanvas.setState({
+      activeBbox: null, // Normal full 19x19 board!
+      interactionMode: js.interactionMode || 'sparring',
+      stones: snap.stones,
+      lastMove: snap.last_move,
+      lastMoveWinrateDelta: snap.played_winrate_delta_pct ?? null,
+      candidates: snap.candidates || [],
+      rootWinrateBlack: wrBlack / 100,
+      currentToPlay: snap.to_play,
+      showCandidates: chkCand ? chkCand.checked : true,
+      showOwnership: chkOwn ? chkOwn.checked : false,
+      showDragons: chkDrag ? chkDrag.checked : false,
+      ownership: snap.ownership_grid || null,
+      dragons: snap.dragons || [],
+      overlaySequence: []
+    });
+
+    const qaStatusEl = document.getElementById('josekiQaStatus');
+    if (qaStatusEl) {
+      qaStatusEl.textContent = snap.move_no === 0
+        ? '基于开局空盘（黑先）'
+        : `基于第 ${snap.move_no} 手盘面（轮${snap.to_play === 'B' ? '黑' : '白'}）`;
+    }
+
+    renderJosekiStudyCommentary(snap.move_commentary, { llmLoading, wrBlack });
+    renderJosekiStudyHistory();
+    drawJosekiWinrateCurve();
+  }
+
+  function renderJosekiStudyCommentary(mc, { llmLoading = false, wrBlack = 50 } = {}) {
+    const card = document.getElementById('josekiCommentCard');
+    if (!card || !mc) return;
+    card.classList.remove('tag-good', 'tag-inaccuracy', 'tag-blunder', 'tag-opening');
+    const tag = mc.eval_tag || 'opening';
+    card.classList.add(`tag-${tag}`);
+
+    const titleEl = document.getElementById('josekiCommentTitle');
+    const badgeEl = document.getElementById('josekiEvalBadge');
+    const metricsEl = document.getElementById('josekiMetrics');
+    const bodyEl = document.getElementById('josekiCommentBody');
+    const actionsEl = document.getElementById('josekiCommentActions');
+
+    if (mc.move_no === 0 || tag === 'opening') {
+      titleEl.textContent = '📍 开局空盘 · 黑先';
+      badgeEl.textContent = '开局';
+      badgeEl.className = 'move-eval-badge';
+      metricsEl.textContent = `黑胜率 ${wrBlack.toFixed(1)}%`;
+    } else {
+      const sideZh = mc.color === 'B' ? '黑' : '白';
+      titleEl.textContent = `第 ${mc.move_no} 手 · ${sideZh} ${mc.coord || 'PASS'}`;
+      const tagMap = {
+        good: { label: '✅ 好手/正着', cls: 'tag-good' },
+        inaccuracy: { label: '⚠️ 稍缓', cls: 'tag-inaccuracy' },
+        blunder: { label: '❌ 问题手', cls: 'tag-blunder' }
+      };
+      const meta = tagMap[tag] || { label: '点评', cls: '' };
+      badgeEl.textContent = meta.label;
+      badgeEl.className = `move-eval-badge ${meta.cls}`;
+
+      const parts = [];
+      if (typeof mc.winrate_delta_pct === 'number') {
+        const sign = mc.winrate_delta_pct >= 0 ? '+' : '';
+        parts.push(`胜率 ${sign}${mc.winrate_delta_pct}%`);
+      }
+      if (typeof mc.obj_loss === 'number' && mc.obj_loss > 0) {
+        parts.push(`亏 ${mc.obj_loss} 目`);
+      }
+      parts.push(mc.source === 'llm_coach' ? '✨ LLM精讲' : '⚡ 引擎快评');
+      metricsEl.textContent = parts.join(' ｜ ');
+    }
+
+    bodyEl.textContent = mc.rule_commentary || mc.commentary || '';
+
+    // Dedicated LLM Commentary UI Box
+    const llmBox = document.getElementById('josekiLlmBox');
+    const llmStatus = document.getElementById('josekiLlmStatus');
+    const llmBody = document.getElementById('josekiLlmBody');
+    if (llmBox && llmStatus && llmBody) {
+      if (mc.move_no === 0 || tag === 'opening') {
+        llmBox.classList.add('hidden');
+      } else if (llmLoading) {
+        llmBox.classList.remove('hidden');
+        llmStatus.textContent = '生成中...';
+        llmBody.textContent = '⏳ 正在结合 9 维棋理分析生成 LLM 深度点评，棋盘可继续自由操作...';
+      } else if (mc.llm_commentary || mc.source === 'llm_coach') {
+        llmBox.classList.remove('hidden');
+        llmStatus.textContent = '已通过防幻觉校验';
+        llmBody.textContent = mc.llm_commentary || mc.commentary || '';
+      } else if (!state.llmConfigured) {
+        llmBox.classList.remove('hidden');
+        llmStatus.textContent = '未接入 API Key';
+        llmBody.textContent = '当前未配置 LLM API Key，仅显示 KataGo 引擎快评；在「周报与配置」页面填入后即可自动显示 LLM 教练深度点评。';
+      } else {
+        llmBox.classList.add('hidden');
+      }
+    }
+
+    const btns = [];
+    if (mc.move_no >= 1 && Array.isArray(mc.best_line) && mc.best_line.length > 0 && mc.coord !== mc.ai_best) {
+      btns.push(
+        `<button class="btn-xs" id="btnJosekiShowBest">▶ 演示引擎正着变化 (${escapeHtml(mc.ai_best || mc.best_line[0])} 起)</button>`
+      );
+    }
+    if (mc.move_no >= 1 && state.llmConfigured && !llmLoading) {
+      btns.push(
+        `<button class="btn-xs" id="btnJosekiAskLlm">${mc.source === 'llm_coach' ? '🔄 重新生成 LLM 点评' : '✨ 生成 LLM 深度点评'}</button>`
+      );
+    }
+    actionsEl.innerHTML = btns.join('');
+
+    const btnShow = document.getElementById('btnJosekiShowBest');
+    if (btnShow) {
+      btnShow.addEventListener('click', () => {
+        const js = state.josekiStudy;
+        const prevSnap = js.snapshots[Math.max(0, mc.move_no - 1)];
+        startVariationPreview(mc.best_line, prevSnap ? prevSnap.to_play : mc.color || 'B', {
+          label: `第 ${mc.move_no} 手引擎正着`,
+          baseStones: prevSnap ? prevSnap.stones : undefined,
+          baseLastMove: prevSnap ? prevSnap.last_move : null,
+          tab: 'joseki'
+        });
+      });
+    }
+
+    const btnLlm = document.getElementById('btnJosekiAskLlm');
+    if (btnLlm) {
+      btnLlm.addEventListener('click', () => {
+        const js = state.josekiStudy;
+        const targetIdx = js.viewIndex;
+        const movesSlice = js.moves.slice(0, targetIdx);
+        const reqId = ++js.reqId;
+        renderJosekiStudyCommentary(mc, { llmLoading: true, wrBlack });
+        fetchJosekiStudyLlm(movesSlice, targetIdx, reqId);
+      });
+    }
+  }
+
+  async function fetchJosekiStudyLlm(movesSlice, targetIdx, reqId) {
+    const js = state.josekiStudy;
+    try {
+      const res = await api('/api/joseki/study-analyze', {
+        method: 'POST',
+        body: JSON.stringify({ moves: movesSlice, komi: 7.5, use_llm: true })
+      });
+      if (reqId !== js.reqId) return;
+      if (res && res.study && js.snapshots[targetIdx]) {
+        js.snapshots[targetIdx] = res.study;
+        if (js.viewIndex === targetIdx) {
+          renderJosekiStudySnapshot(res.study, { llmLoading: false });
+        }
+      }
+    } catch {
+      if (reqId !== js.reqId) return;
+      const snap = js.snapshots[js.viewIndex];
+      if (snap) renderJosekiStudyCommentary(snap.move_commentary, { llmLoading: false, wrBlack: snap.winrate_black });
+    }
+  }
+
+  function renderJosekiAnchors() {
+    const bar = document.getElementById('josekiAnchorsBar');
+    if (!bar) return;
+    const anchors = state.josekiStudy.anchors || [];
+    if (anchors.length === 0) {
+      bar.innerHTML = '当前锚点：<span class="muted-sm">默认针对当前开局研究盘面（可用左侧框选/点龙/试下辅助定位）</span>';
+      return;
+    }
+    bar.innerHTML =
+      '当前锚点：' +
+      anchors.map((a) => `<span class="anchor-chip">${escapeHtml(a.label)}</span>`).join('');
+  }
+
+  async function submitJosekiQa(question) {
+    const js = state.josekiStudy;
+    const snap = js.snapshots[js.viewIndex];
+    if (!snap) return;
+
+    const list = document.getElementById('josekiQaList');
+    const isAboutLastMove =
+      js.viewIndex >= 1 &&
+      /(这步|这手|刚才|上一手|亏在哪|为什么不好|为什么不如)/.test(question) &&
+      !js.anchors.some((a) => a.kind === 'trial_sequence');
+
+    let customSetup;
+    let displayLabel;
+    if (isAboutLastMove) {
+      const prevSnap = js.snapshots[js.viewIndex - 1];
+      customSetup = {
+        moves: js.moves.slice(0, js.viewIndex - 1).map((m) => ({ c: m.c, m: m.m })),
+        toPlay: prevSnap ? prevSnap.to_play : snap.last_color || 'B',
+        userColor: snap.last_color || 'B',
+        komi: snap.komi ?? 7.5,
+        playedCoord: snap.last_move || null
+      };
+      displayLabel = `第 ${snap.move_no} 手 (${snap.last_color === 'B' ? '黑' : '白'} ${snap.last_move})`;
+    } else {
+      customSetup = {
+        moves: js.moves.slice(0, js.viewIndex).map((m) => ({ c: m.c, m: m.m })),
+        toPlay: snap.to_play || 'B',
+        userColor: snap.to_play || 'B',
+        komi: snap.komi ?? 7.5,
+        playedCoord: null
+      };
+      displayLabel = snap.move_no === 0 ? '开局空盘' : `第 ${snap.move_no} 手后盘面`;
+    }
+
+    const userDiv = document.createElement('div');
+    userDiv.className = 'qa-msg user';
+    userDiv.innerHTML = `<strong>你 (${escapeHtml(displayLabel)}):</strong> ${escapeHtml(question)}`;
+    list.appendChild(userDiv);
+
+    const agentDiv = document.createElement('div');
+    agentDiv.className = 'qa-msg agent';
+    agentDiv.innerHTML = '<span class="muted-sm">正在基于当前开局研究盘面取证与 LLM 推演...</span>';
+    list.appendChild(agentDiv);
+    list.scrollTop = list.scrollHeight;
+
+    try {
+      const data = await api('/api/qa/ask', {
+        method: 'POST',
+        body: JSON.stringify({
+          qa_id: js.qaId,
+          custom_setup: customSetup,
+          question,
+          anchors: js.anchors
+        })
+      });
+      if (data.qa_id) js.qaId = data.qa_id;
+      renderFinalQaResult(agentDiv, data, 'joseki');
+      list.scrollTop = list.scrollHeight;
+    } catch (err) {
+      agentDiv.className = 'qa-msg anchor-warn';
+      agentDiv.textContent = err.message;
+    }
+  }
+
+  function renderJosekiStudyHistory() {
+    const js = state.josekiStudy;
+    const listEl = document.getElementById('josekiHistoryList');
+    const statusEl = document.getElementById('josekiStudyStatus');
+    if (!listEl) return;
+
+    const totalMoves = Math.max(0, js.snapshots.length - 1);
+    if (statusEl) {
+      statusEl.textContent = `当前第 ${js.viewIndex} / ${totalMoves} 手`;
+    }
+
+    if (totalMoves === 0) {
+      listEl.innerHTML = '<div class="empty-tip">尚未落子，点击棋盘任意位置开始研究开局布局。</div>';
+      return;
+    }
+
+    const rows = [];
+    for (let i = 1; i < js.snapshots.length; i++) {
+      const s = js.snapshots[i];
+      const mc = s.move_commentary || {};
+      const sideZh = s.last_color === 'B' ? '⚫ 黑' : '⚪ 白';
+      const delta = typeof s.played_winrate_delta_pct === 'number' ? s.played_winrate_delta_pct : 0;
+      const deltaCls = delta >= 0 ? 'wr-delta-pos' : 'wr-delta-neg';
+      const deltaStr = `${delta >= 0 ? '+' : ''}${delta}%`;
+      const tagIcon = mc.eval_tag === 'blunder' ? '❌' : mc.eval_tag === 'inaccuracy' ? '⚠️' : '✅';
+      rows.push(`
+        <div class="joseki-hist-row tag-${mc.eval_tag || 'good'} ${i === js.viewIndex ? 'active' : ''}" data-jidx="${i}">
+          <span><strong>#${i}</strong> ${sideZh} <strong>${escapeHtml(s.last_move || 'PASS')}</strong></span>
+          <span class="muted-sm">黑胜率 ${Number(s.winrate_black).toFixed(1)}%</span>
+          <span class="${deltaCls}">胜率 ${deltaStr} ${tagIcon}</span>
+        </div>
+      `);
+    }
+    listEl.innerHTML = rows.join('');
+    listEl.querySelectorAll('.joseki-hist-row').forEach((row) => {
+      row.addEventListener('click', () => jumpJosekiStudyMove(parseInt(row.dataset.jidx, 10)));
+    });
+    listEl.scrollTop = listEl.scrollHeight;
+  }
+
+  function drawJosekiWinrateCurve() {
+    const canvas = document.getElementById('josekiCurveCanvas');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // 50% Winrate midline
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.30)';
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(0, h / 2);
+    ctx.lineTo(w, h / 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+    ctx.font = '10px "Segoe UI", sans-serif';
+    ctx.fillText('100%', 4, 10);
+    ctx.fillText('50%', 4, h / 2 - 3);
+    ctx.fillText('0%', 4, h - 3);
+
+    const snaps = state.josekiStudy.snapshots;
+    if (snaps.length < 2) return;
+
+    ctx.beginPath();
+    snaps.forEach((s, idx) => {
+      const x = (idx / (snaps.length - 1)) * w;
+      const wr = Math.max(0, Math.min(1, (s.winrate_black ?? 50) / 100));
+      const y = (1 - wr) * (h - 6) + 3;
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.lineTo(w, h);
+    ctx.lineTo(0, h);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+    ctx.fill();
+
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    snaps.forEach((s, idx) => {
+      const x = (idx / (snaps.length - 1)) * w;
+      const wr = Math.max(0, Math.min(1, (s.winrate_black ?? 50) / 100));
+      const y = (1 - wr) * (h - 6) + 3;
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    // Active move cursor
+    const curX = (state.josekiStudy.viewIndex / Math.max(1, snaps.length - 1)) * w;
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(curX, 0);
+    ctx.lineTo(curX, h);
+    ctx.stroke();
   }
 
   async function loadJosekiCatalog() {
-    const level = document.getElementById('josekiLevelFilter').value;
+    const levelSel = document.getElementById('josekiLevelFilter');
+    const level = levelSel ? levelSel.value : '';
     const data = await api(`/api/joseki${level ? `?level=${encodeURIComponent(level)}` : ''}`);
     const listEl = document.getElementById('josekiCatalogList');
+    if (!listEl) return;
     listEl.innerHTML = (data.items || [])
       .map(
         (j) => `
         <div class="joseki-card-item" data-jid="${j.joseki_id}">
           <div><strong>${escapeHtml(j.joseki_name)}</strong></div>
-          <div class="muted-sm">${j.corner_type} ｜ 适用 ${j.level}</div>
+          <div class="muted-sm">${j.corner_type} ｜ 适用 ${j.level} · 点击摆上棋盘</div>
         </div>
       `
       )
       .join('');
 
     listEl.querySelectorAll('.joseki-card-item').forEach((el) => {
-      el.addEventListener('click', () => selectJoseki(el.dataset.jid));
-    });
-
-    if (data.items && data.items.length > 0) {
-      await selectJoseki(data.items[0].joseki_id);
-    }
-  }
-
-  async function selectJoseki(josekiId) {
-    document.querySelectorAll('.joseki-card-item').forEach((el) =>
-      el.classList.toggle('active', el.dataset.jid === josekiId)
-    );
-    const data = await api(`/api/joseki/${encodeURIComponent(josekiId)}/tree`);
-    state.activeJosekiTree = data.tree;
-
-    if (state.josekiMode === 'recall') {
-      startJosekiRecallQuiz();
-    } else {
-      const leaf = data.tree.flat_nodes[data.tree.flat_nodes.length - 1];
-      renderJosekiExploreNode(leaf);
-    }
-  }
-
-  function renderJosekiExploreNode(node) {
-    state.activeJosekiNode = node;
-    const seq = node.seq_moves.map((s, idx) => ({ color: s.c, coord: s.m, num: idx + 1 }));
-    boardCanvas.setState({
-      activeBbox: [9, 0, 18, 9],
-      interactionMode: 'navigate',
-      stones: { B: [], W: [] },
-      overlaySequence: seq,
-      candidates: [],
-      ownership: null
-    });
-
-    document.getElementById('boardTitle').textContent = `定式实验室 · ${node.joseki_name}`;
-    document.getElementById('boardMeta').textContent = `右上角标准型 ｜ 黑方评估: ${node.eval_score_black >= 0 ? '+' : ''}${node.eval_score_black} 目`;
-
-    const card = document.getElementById('josekiNodeCard');
-    card.classList.remove('hidden');
-
-    const stepBtns = state.activeJosekiTree.flat_nodes
-      .map(
-        (n, idx) =>
-          `<button class="btn-xs ${n.id === node.id ? 'anchor-chip' : ''}" data-jnode="${n.id}">第${idx + 1}步 (${n.move})</button>`
-      )
-      .join(' ');
-
-    const wrongBtns = (node.wrong_moves || [])
-      .map(
-        (w) =>
-          `<button class="var-btn" data-wrongmove="${w.move}">⚠️ 演示错着 ${w.move} 惩罚线 (亏${w.loss}目)</button>`
-      )
-      .join(' ');
-
-    card.innerHTML = `
-      <div><strong>步骤切换：</strong> ${stepBtns}</div>
-      <div style="margin-top:8px"><strong>一句核心意图：</strong> ${escapeHtml(node.intent)}</div>
-      <div style="margin-top:4px">
-        <strong>能否脱先：</strong>
-        <span style="color:${node.tenuki_ok ? '#86efac' : '#fca5a5'}">${node.tenuki_ok ? '✅ 可以脱先' : '❌ 局部急所不可脱先'}</span>
-        — ${escapeHtml(node.tenuki_note)}
-      </div>
-      <div class="muted-sm" style="margin-top:4px">
-        人类各段位选择概率：12k ${(node.human_prob['12k'] * 100 || 50).toFixed(0)}% ｜ 5k ${(node.human_prob['5k'] * 100 || 50).toFixed(0)}% ｜ 1d ${(node.human_prob['1d'] * 100 || 50).toFixed(0)}%
-      </div>
-      ${wrongBtns ? `<div class="var-pills">${wrongBtns}</div>` : ''}
-      <div id="josekiPunishNote" class="muted-sm" style="margin-top:6px"></div>
-    `;
-
-    card.querySelectorAll('[data-jnode]').forEach((b) => {
-      b.addEventListener('click', () => {
-        const target = state.activeJosekiTree.flat_nodes.find((x) => x.id === b.dataset.jnode);
-        if (target) renderJosekiExploreNode(target);
+      el.addEventListener('click', async () => {
+        const treeData = await api(`/api/joseki/${encodeURIComponent(el.dataset.jid)}/tree`);
+        const flat = treeData.tree && treeData.tree.flat_nodes;
+        if (flat && flat.length > 0) {
+          const leaf = flat[flat.length - 1];
+          await loadJosekiPresetSequence(leaf.seq_moves || []);
+        }
       });
     });
-
-    card.querySelectorAll('[data-wrongmove]').forEach((b) => {
-      b.addEventListener('click', async () => {
-        const wm = b.dataset.wrongmove;
-        const res = await api(`/api/joseki/${encodeURIComponent(node.joseki_id)}/punish`, {
-          method: 'POST',
-          body: JSON.stringify({ node_id: node.id, move: wm })
-        });
-        const p = res.result;
-        document.getElementById('josekiPunishNote').innerHTML =
-          `<strong style="color:#fca5a5">错着 ${p.wrong_move} 惩罚解析（亏 ${p.loss} 目）：</strong> ${escapeHtml(p.reason)} ｜ 惩罚手顺: ${p.punish_line.join(' → ')}`;
-
-        const baseSeq = node.seq_moves.map((s, idx) => ({ color: s.c, coord: s.m, num: idx + 1 }));
-        let nextColor = node.color === 'B' ? 'W' : 'B';
-        const fullSeq = [...baseSeq, { color: nextColor, coord: wm, num: baseSeq.length + 1 }];
-        nextColor = nextColor === 'B' ? 'W' : 'B';
-        p.punish_line.forEach((pm) => {
-          fullSeq.push({ color: nextColor, coord: pm, num: fullSeq.length + 1 });
-          nextColor = nextColor === 'B' ? 'W' : 'B';
-        });
-        boardCanvas.setState({ overlaySequence: fullSeq });
-      });
-    });
-  }
-
-  function startJosekiRecallQuiz() {
-    state.recallSequence = [];
-    boardCanvas.setState({
-      activeBbox: [9, 0, 18, 9],
-      interactionMode: 'recall',
-      stones: { B: [], W: [] },
-      overlaySequence: []
-    });
-    const card = document.getElementById('josekiNodeCard');
-    card.classList.remove('hidden');
-    card.innerHTML = `
-      <div><strong>✍️ 定式默写考核：${escapeHtml(state.activeJosekiTree.joseki_name)}</strong></div>
-      <div class="muted-sm" style="margin:6px 0">请在右上角依次点击摆出该定式的前序手顺（从第 1 手开始），完成后点击校验。</div>
-      <div id="recallSeqText" class="score-tag">已默写: （空）</div>
-      <div class="btn-row" style="margin-top:8px">
-        <button id="btnRecallReset" class="btn-sm">清空重摆</button>
-        <button id="btnRecallVerify" class="btn-primary">提交默写校验</button>
-      </div>
-      <div id="recallResultMsg" style="margin-top:8px"></div>
-    `;
-
-    document.getElementById('btnRecallReset').addEventListener('click', () => {
-      state.recallSequence = [];
-      boardCanvas.setState({ overlaySequence: [] });
-      document.getElementById('recallSeqText').textContent = '已默写: （空）';
-    });
-
-    document.getElementById('btnRecallVerify').addEventListener('click', async () => {
-      const res = await api(`/api/joseki/${encodeURIComponent(state.activeJosekiTree.joseki_id)}/recall`, {
-        method: 'POST',
-        body: JSON.stringify({ moves: state.recallSequence })
-      });
-      const r = res.result;
-      document.getElementById('recallResultMsg').innerHTML = `
-        <strong style="color:${r.passed ? '#86efac' : '#fca5a5'}">${r.passed ? '✅ ' : '❌ '}${escapeHtml(r.feedback)}</strong>
-      `;
-    });
-  }
-
-  function handleJosekiRecallClick(coord) {
-    if (state.recallSequence.includes(coord)) return;
-    const firstColor =
-      (state.activeJosekiTree &&
-        state.activeJosekiTree.flat_nodes[0] &&
-        state.activeJosekiTree.flat_nodes[0].seq_moves[0].c) ||
-      'B';
-    state.recallSequence.push(coord);
-    let c = firstColor;
-    const overlay = state.recallSequence.map((m, idx) => {
-      const item = { color: c, coord: m, num: idx + 1 };
-      c = c === 'B' ? 'W' : 'B';
-      return item;
-    });
-    boardCanvas.setState({ overlaySequence: overlay });
-    const txt = document.getElementById('recallSeqText');
-    if (txt) txt.textContent = `已默写: ${state.recallSequence.join(' → ')}`;
   }
 
   // ==================== MODULE 4: WEEKLY REPORT, CALIBRATION & SETTINGS ====================
